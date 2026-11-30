@@ -24,7 +24,7 @@ const data: CCFDataFile = {
   source: `${internationalData.source}; ${chineseJournalData.source}`,
   venues: [...internationalData.venues, ...chineseJournalData.venues],
 };
-const MATCHER_VERSION = "0.1.19-strict-journal-prefix";
+const MATCHER_VERSION = "0.1.20-extra-bare-year";
 
 const genericTokens = new Set([
   "acm",
@@ -768,43 +768,64 @@ function findVenueFromQuery(
   return undefined;
 }
 
+function matchCandidate(candidate: VenueCandidate): MatchResult | undefined {
+  const match = findVenue(candidate.value, candidate.kindHint);
+  if (!match) return undefined;
+
+  // Extra 裸行只接受精确类命中，避免把 "ICLR submission" 当作 venue 标注。
+  if (
+    candidate.field.startsWith("extra:bare") &&
+    (match.confidence ?? 0) < 0.96
+  ) {
+    return undefined;
+  }
+  if (!candidateSupportsAmbiguousBareAbbr(candidate, match)) return undefined;
+  if (
+    candidate.context &&
+    isAbbreviationCandidate(candidate.value) &&
+    !contextSupportsMatch(match, candidate.context)
+  ) {
+    return undefined;
+  }
+  return match;
+}
+
+function findBareVenueYear(
+  candidates: VenueCandidate[],
+  match: MatchResult,
+): string | undefined {
+  for (const candidate of candidates) {
+    if (!candidate.yearHint || !candidate.field.startsWith("extra:bare")) {
+      continue;
+    }
+    const annotation = matchCandidate(candidate);
+    if (
+      annotation &&
+      annotation.abbr === match.abbr &&
+      annotation.fullName === match.fullName
+    ) {
+      return candidate.yearHint;
+    }
+  }
+  return undefined;
+}
+
 export function matchCandidates(
   candidates: VenueCandidate[],
   isPreprint: boolean,
 ): MatchResult {
   for (const candidate of candidates) {
-    const match = findVenue(candidate.value, candidate.kindHint);
-    if (match) {
-      // Extra 裸行（无 key 文本）只接受精确类命中（置信度 ≥0.96：精确简称/
-      // 别名、紧凑别名、精确文本别名、精确全称）。开头简称（0.92）与受限
-      // 模糊（≤0.9）会把 "ICLR submission"、"Proceedings of a workshop on
-      // Vision and Language" 之类的非标注文本误判成 venue，必须拒绝。
-      if (
-        candidate.field.startsWith("extra:bare") &&
-        (match.confidence ?? 0) < 0.96
-      ) {
-        continue;
-      }
-      if (!candidateSupportsAmbiguousBareAbbr(candidate, match)) {
-        continue;
-      }
-      if (
-        candidate.context &&
-        isAbbreviationCandidate(candidate.value) &&
-        !contextSupportsMatch(match, candidate.context)
-      ) {
-        continue;
-      }
-      return {
-        ...match,
-        year: candidate.yearHint,
-        // preprint 条目的 Date 是提交日，与录取届次无关，标记供显示层抑制 date 兜底。
-        preprintSignal: isPreprint || undefined,
-        matchedField: candidate.field,
-        matchedValue: candidate.value,
-        matchMethod: describeCandidateMatch(candidate, match.matchMethod),
-      };
-    }
+    const match = matchCandidate(candidate);
+    if (!match) continue;
+    return {
+      ...match,
+      year: candidate.yearHint ?? findBareVenueYear(candidates, match),
+      // preprint 条目的 Date 是提交日，与录取届次无关，标记供显示层抑制 date 兜底。
+      preprintSignal: isPreprint || undefined,
+      matchedField: candidate.field,
+      matchedValue: candidate.value,
+      matchMethod: describeCandidateMatch(candidate, match.matchMethod),
+    };
   }
 
   if (isPreprint) {

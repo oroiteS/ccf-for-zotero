@@ -51,7 +51,7 @@ function makeItem(
 describe("local CCF matcher", () => {
   it("loads the CCF catalog", () => {
     assert.equal(getVenueCount(), 750);
-    assert.match(getMatcherVersion(), /^0\.1\.19/);
+    assert.match(getMatcherVersion(), /^0\.1\.20/);
   });
 
   const cases: Array<[string, string, string]> = [

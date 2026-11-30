@@ -37,6 +37,36 @@ describe("bare extra venue lines", () => {
     assert.equal(result.year, "2025");
   });
 
+  it("uses the year from a bare line when the proceedings already match the same venue", () => {
+    const item = makeItem({
+      proceedingsTitle:
+        "Proceedings of the 20th ACM Conference on Recommender Systems",
+      date: "2026-09-27",
+      url: "http://arxiv.org/abs/2607.10235",
+      extra: "arXiv:2607.10235 [cs.CL]\nRecSys 2026",
+    });
+    const result = resolveItemMatch(item);
+
+    assert.equal(result.abbr, "RecSys");
+    assert.equal(result.matchedField, "proceedingsTitle");
+    assert.equal(result.year, "2026");
+    assert.ok(
+      formatItemDiagnostics(item).includes("显示年份：2026（来源：venue 标注年份）"),
+    );
+  });
+
+  it("ignores years in bare lines for another venue or a submission note", () => {
+    const item = makeItem({
+      proceedingsTitle:
+        "Proceedings of the 20th ACM Conference on Recommender Systems",
+      extra: "AAAI 2027\nRecSys submission 2028",
+    });
+
+    const result = resolveItemMatch(item);
+    assert.equal(result.abbr, "RecSys");
+    assert.equal(result.year, undefined);
+  });
+
   it("never matches a submission note that merely starts with a venue name", () => {
     // "ICLR submission" 只能走开头简称匹配（置信度 0.92），
     // 裸行通道要求精确命中（≥0.96），必须拒绝。
