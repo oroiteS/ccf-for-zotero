@@ -1,5 +1,58 @@
+import type { MatchResult, VenueCandidate } from "./types";
+
 function pickYear(value: string): string | undefined {
   return value.match(/\b(20\d{2})\b/)?.[1];
+}
+
+const knownNonCcfConferences = [
+  { abbr: "COLM", fullName: "Conference on Language Modeling" },
+];
+const conferenceEditionPrefix =
+  /^(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth) /;
+const conferenceVenueFields = new Set([
+  "conferenceName",
+  "proceedingsTitle",
+  "publicationTitle",
+  "seriesTitle",
+  "extra",
+  "extra:bare",
+  "extra:comments",
+]);
+
+function findKnownNonCcfConference(value: string) {
+  const name = value
+    .toLowerCase()
+    .replace(/[(),]/g, " ")
+    .replace(/\b(?:19|20)\d{2}\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^proceedings of /, "")
+    .replace(/^the /, "")
+    .replace(conferenceEditionPrefix, "")
+    .replace(/^annual /, "");
+  return knownNonCcfConferences.find(({ abbr, fullName }) => {
+    const short = abbr.toLowerCase();
+    const full = fullName.toLowerCase();
+    return name === short || name === full || name === `${full} ${short}`;
+  });
+}
+
+export function matchKnownNonCcfConference(
+  candidate: VenueCandidate,
+): MatchResult | undefined {
+  // 只用完整 venue 线索确认会议，避免从论文标题或投稿备注的括号中认定录用。
+  if (!conferenceVenueFields.has(candidate.field)) return undefined;
+  const conference = findKnownNonCcfConference(candidate.value);
+  if (!conference) return undefined;
+  return {
+    ...conference,
+    status: "none",
+    source: "auto",
+    venueText: candidate.value,
+    year: pickYear(candidate.value),
+    confidence: 1,
+    matchMethod: "内置非 CCF 会议精确匹配",
+  };
 }
 
 function includesAny(value: string, patterns: RegExp[]): boolean {
@@ -87,6 +140,9 @@ const aliasRules: Array<{ alias: string; patterns: RegExp[] }> = [
 export function formatNonCcfVenueText(value?: string): string {
   const original = value?.replace(/\s+/g, " ").trim();
   if (!original) return "Venue";
+
+  const conference = findKnownNonCcfConference(original);
+  if (conference) return conference.abbr;
 
   const findings = findingsAlias(original);
   if (findings) return findings;

@@ -1,6 +1,7 @@
 import ccfData from "../data/ccf-2026.json";
 import highQualityJournalData from "../data/ccf-high-quality-journals-2025.json";
 import { ccfVenueAugmentations } from "../data/ccfVenueAugmentations";
+import { matchKnownNonCcfConference } from "./nonCcfAliases";
 import {
   CCFDataFile,
   CCFKind,
@@ -24,7 +25,7 @@ const data: CCFDataFile = {
   source: `${internationalData.source}; ${chineseJournalData.source}`,
   venues: [...internationalData.venues, ...chineseJournalData.venues],
 };
-const MATCHER_VERSION = "0.1.20-extra-bare-year";
+const MATCHER_VERSION = "0.1.21-colm";
 
 const genericTokens = new Set([
   "acm",
@@ -770,7 +771,7 @@ function findVenueFromQuery(
 
 function matchCandidate(candidate: VenueCandidate): MatchResult | undefined {
   const match = findVenue(candidate.value, candidate.kindHint);
-  if (!match) return undefined;
+  if (!match) return matchKnownNonCcfConference(candidate);
 
   // Extra 裸行只接受精确类命中，避免把 "ICLR submission" 当作 venue 标注。
   if (
@@ -814,20 +815,24 @@ export function matchCandidates(
   candidates: VenueCandidate[],
   isPreprint: boolean,
 ): MatchResult {
+  let knownNonCcf: MatchResult | undefined;
   for (const candidate of candidates) {
     const match = matchCandidate(candidate);
     if (!match) continue;
-    return {
+    const result = {
       ...match,
-      year: candidate.yearHint ?? findBareVenueYear(candidates, match),
+      year: candidate.yearHint ?? match.year ?? findBareVenueYear(candidates, match),
       // preprint 条目的 Date 是提交日，与录取届次无关，标记供显示层抑制 date 兜底。
       preprintSignal: isPreprint || undefined,
       matchedField: candidate.field,
       matchedValue: candidate.value,
       matchMethod: describeCandidateMatch(candidate, match.matchMethod),
     };
+    if (result.status === "matched") return result;
+    knownNonCcf ??= result;
   }
 
+  if (knownNonCcf) return knownNonCcf;
   if (isPreprint) {
     return {
       status: "preprint",

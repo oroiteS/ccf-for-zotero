@@ -1,5 +1,10 @@
 # Release Notes
 
+## v0.2.21
+
+- 新增目录外会议 COLM（Conference on Language Modeling）。从 OpenReview 导入的 `Second Conference on Language Modeling` 在简洁模式下显示为 `None|COLM 2025`，经典模式下显示为 `CCF None | COLM 2025`。诊断保留导入时的会议全称。
+- 保留 arXiv 链接的条目也可通过 Extra 中单独一行 `COLM 2025` 或 `CCF Venue: COLM 2025` 识别会议和届次。
+
 ## v0.2.20
 
 ### 修复

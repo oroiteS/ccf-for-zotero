@@ -51,7 +51,7 @@ function makeItem(
 describe("local CCF matcher", () => {
   it("loads the CCF catalog", () => {
     assert.equal(getVenueCount(), 750);
-    assert.match(getMatcherVersion(), /^0\.1\.20/);
+    assert.match(getMatcherVersion(), /^0\.1\.21/);
   });
 
   const cases: Array<[string, string, string]> = [
@@ -512,8 +512,64 @@ describe("local CCF matcher", () => {
     assert.equal(icmisiResult.venueText, "ICMISI");
   });
 
+  it("shows the COLM abbreviation in the column and diagnostics for an OpenReview import", () => {
+    const conferenceName = "Second Conference on Language Modeling";
+    const item = makeItem({
+      conferenceName,
+      date: "2025/08/26",
+      url: "https://openreview.net/forum?id=6ox8XZGOqP#discussion",
+    });
+    const result = resolveItemMatch(item);
+    assert.equal(result.status, "none");
+    assert.equal(result.rank, undefined);
+    assert.equal(result.matchedField, "conferenceName");
+    assert.equal(result.venueText, conferenceName);
+    const state = { ...result, itemKey: "1:100", updatedAt: "", matchYear: result.year };
+    const cell = unpackColumnData(formatColumnDataForState(state, { year: "2025", style: "compact" }));
+    assert.equal(cell.display, "None|COLM 2025");
+    assert.ok(cell.title.includes(conferenceName));
+    assert.ok(formatItemDiagnostics(item).includes("结果：CCF None | COLM 2025\n"));
+  });
+
+  it("uses the COLM edition year on arXiv items with explicit conference evidence", () => {
+    for (const extra of ["COLM 2025", "CCF Venue: COLM 2025", "Comments: Accepted at COLM 2025"]) {
+      const item = makeItem({
+        url: "https://arxiv.org/abs/2504.14225v2",
+        date: "2024/12/15",
+        extra,
+      }, "webpage");
+      const result = resolveItemMatch(item);
+      assert.equal(result.status, "none", extra);
+      assert.equal(result.abbr, "COLM");
+      assert.equal(result.year, "2025");
+      assert.equal(result.preprintSignal, true);
+      assert.ok(formatItemDiagnostics(item).includes("结果：CCF None | COLM 2025\n"));
+    }
+  });
+
+  it("keeps arXiv for a COLM submission, workshop or mention in a title", () => {
+    for (const extra of ["", "Under review at COLM 2025", "Submission (COLM)", "COLM 2025 Workshop"]) {
+      const item = makeItem({
+        title: "Our method (COLM)",
+        url: "https://arxiv.org/abs/2504.14225v2",
+        extra,
+      }, "webpage");
+      assert.equal(resolveItemMatch(item).status, "preprint", extra);
+    }
+  });
+
+  it("keeps an existing CCF match when another field mentions COLM", () => {
+    const item = makeItem({ conferenceName: "COLM", extra: "CCF Venue: COLING 2025" });
+    const result = resolveItemMatch(item);
+    assert.equal(result.status, "matched");
+    assert.equal(result.abbr, "COLING");
+  });
+
   it("shortens common non-CCF venue labels without changing rank state", () => {
     const cases: Array<[string, string]> = [
+      ["Conference on Language Modeling", "COLM"],
+      ["First Conference on Language Modeling", "COLM"],
+      ["Proceedings of the 3rd Conference on Language Modeling (COLM)", "COLM"],
       ["ACM SIGKDD Explorations Newsletter", "KDD Explorations"],
       ["Artificial Intelligence Review", "AI Review"],
       [
