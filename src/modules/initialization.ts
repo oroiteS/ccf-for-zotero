@@ -254,7 +254,11 @@ export async function collectInitializationItems(
 
   if (scope === "current-collection") {
     try {
-      const collection = pane?.getSelectedCollection?.();
+      // 多选时使用 Zotero 合并后的列表，单选分类时仍取该分类的全部条目。
+      const rows = pane?.getCollectionTreeRows?.();
+      const collection = rows
+        ? rows.length === 1 && rows[0].isCollection() && rows[0].ref
+        : pane?.getSelectedCollection?.();
       if (collection) {
         await addItemsWithProgress(
           items,

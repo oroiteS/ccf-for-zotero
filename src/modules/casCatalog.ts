@@ -35,9 +35,9 @@ export async function ensureCASCatalog(): Promise<CASCatalog> {
           );
         }
         try {
-          Services.scriptloader.loadSubScript(
-            `${rootURI}/content/scripts/${CAS_CATALOG_SCRIPT}`,
-            getCASCatalogRuntimeGlobal(),
+          Services.scriptloader.loadSubScriptWithOptions(
+            `${rootURI}content/scripts/${CAS_CATALOG_SCRIPT}`,
+            { target: getCASCatalogRuntimeGlobal(), allowUnsafeURL: true },
           );
         } catch (error) {
           ztoolkit.log("Could not load bundled CAS catalog script", error);

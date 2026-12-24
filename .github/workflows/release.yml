@@ -43,7 +43,7 @@ jobs:
           fi
           VERSION="${TAG_NAME#v}"
           mkdir -p release-assets
-          cp .scaffold/build/ccf-for-zotero.xpi "release-assets/ccf-for-zotero-${VERSION}-zotero10.xpi"
+          cp .scaffold/build/ccf-for-zotero.xpi "release-assets/ccf-for-zotero-${VERSION}-zotero11.xpi"
           cp .scaffold/build/update.json release-assets/update.json
           echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
 

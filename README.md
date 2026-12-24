@@ -6,17 +6,17 @@
 
 <p align="center">
   <strong>在 Zotero 中查看 CCF 与 CAS 分级</strong><br>
-  面向中国用户的离线分级助手，支持 Zotero 10。
+  面向中国用户的离线分级助手，支持 Zotero 10 和 11。
 </p>
 
 <p align="center">
   <a href="https://github.com/oroiteS/ccf-for-zotero/releases/latest"><img src="https://img.shields.io/github/v/release/oroiteS/ccf-for-zotero?style=flat-square&label=release" alt="Latest release"></a>
   <a href="https://github.com/oroiteS/ccf-for-zotero/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/oroiteS/ccf-for-zotero/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/Zotero-10.x-CC2936?style=flat-square&logo=zotero&logoColor=white" alt="Zotero 10">
+  <img src="https://img.shields.io/badge/Zotero-10.x%20%7C%2011.x-CC2936?style=flat-square&logo=zotero&logoColor=white" alt="Zotero 10 和 11">
   <img src="https://img.shields.io/github/license/oroiteS/ccf-for-zotero?style=flat-square" alt="License">
 </p>
 
-当前版本：`0.2.21`
+当前版本：`0.2.22`
 
 ## 界面预览
 
@@ -44,7 +44,7 @@
 
 ## 安装
 
-1. 前往 [Releases](https://github.com/oroiteS/ccf-for-zotero/releases) 下载 `ccf-for-zotero-0.2.21-zotero10.xpi`。
+1. 前往 [Releases](https://github.com/oroiteS/ccf-for-zotero/releases) 下载 `ccf-for-zotero-0.2.22-zotero11.xpi`。
 2. 打开 Zotero，进入 `工具` -> `插件`。
 3. 点击右上角齿轮，选择 `Install Add-on From File...`。
 4. 选择下载的 `.xpi` 文件，安装后重启 Zotero。

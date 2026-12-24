@@ -1,5 +1,12 @@
 # Release Notes
 
+## v0.2.22
+
+- 支持 Zotero 11.x，保留 Zotero 10 支持。已安装旧版的用户可直接安装新版 XPI，沿用原有设置和分级缓存。
+- 右键和工具菜单读取所在窗口的选中条目。更新分级后，同步刷新各窗口已加载的资料库标签页。
+- 同时选中多个分类时，按当前合并列表初始化。后台预热在资料库就绪后启动。
+- 更新主脚本与 CAS 离线目录的加载方式，适配 Zotero 11 的脚本加载限制。
+
 ## v0.2.21
 
 - 新增目录外会议 COLM（Conference on Language Modeling）。从 OpenReview 导入的 `Second Conference on Language Modeling` 在简洁模式下显示为 `None|COLM 2025`，经典模式下显示为 `CCF None | COLM 2025`。诊断保留导入时的会议全称。

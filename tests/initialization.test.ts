@@ -92,6 +92,24 @@ describe("CCF/CAS initialization planning", () => {
     }
   });
 
+  it("uses the merged Zotero 11 list when several collections are selected", async () => {
+    const rows = [20, 21].map((id) => ({
+      isCollection: () => true,
+      ref: { getChildItems: () => [makeItem(id)] },
+    }));
+    const win = {
+      ZoteroPane: {
+        getCollectionTreeRows: () => rows,
+        getSortedItems: () => [makeItem(20), makeItem(21), makeItem(21)],
+      },
+    } as unknown as Window;
+    const items = await collectInitializationItems("current-collection", win);
+    assert.deepEqual(items.map((item) => item.id), [20, 21]);
+    rows.pop();
+    const single = await collectInitializationItems("current-collection", win);
+    assert.deepEqual(single.map((item) => item.id), [20]);
+  });
+
   it("collects My Library top-level items", async () => {
     const originalZotero = (globalThis as any).Zotero;
     (globalThis as any).Zotero = {

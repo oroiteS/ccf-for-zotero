@@ -16,7 +16,6 @@ import {
   registerPreferencesPane,
   unregisterPreferencesPane,
 } from "./modules/preferences";
-import { createZToolkit } from "./utils/ztoolkit";
 import { setCCFSortColumnKey } from "./modules/viewRefresh";
 
 async function onStartup() {
@@ -43,14 +42,21 @@ async function onStartup() {
 }
 
 async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
-  addon.data.ztoolkit = createZToolkit();
   registerRightClickMenu(win);
   registerToolsMenu(win);
+  // Zotero 11 可能先打开阅读器窗口，等资料库就绪再启动预热。
+  if (win.ZoteroPane?.itemsView) startBackgroundWarmup(win);
+}
+
+/** 新建资料库标签时，主窗口可能早已加载。 */
+function onLibraryViewLoad(win: Window): void {
   startBackgroundWarmup(win);
 }
 
-async function onMainWindowUnload(win: Window): Promise<void> {
-  ztoolkit.unregisterAll();
+/** 关闭一个窗口时保留其他窗口共用的工具和通知。 */
+function onMainWindowUnload(win: Window): void {
+  win.document.getElementById("ccf-for-zotero-menu")?.remove();
+  win.document.getElementById("ccf-for-zotero-tools-menu")?.remove();
 }
 
 function onShutdown(): void {
@@ -60,6 +66,7 @@ function onShutdown(): void {
   shutdownInvalidationRecompute();
   setCCFSortColumnKey(undefined);
   unregisterPreferencesPane();
+  for (const win of Zotero.getMainWindows()) onMainWindowUnload(win);
   clearRecognitionProjectObservers();
   ztoolkit.unregisterAll();
   addon.data.alive = false;
@@ -116,5 +123,6 @@ export default {
   onNotify,
   onMainWindowLoad,
   onMainWindowUnload,
+  onLibraryViewLoad,
   onPrefsEvent,
 };

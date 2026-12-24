@@ -80,6 +80,20 @@ describe("recognition project preferences", () => {
         }
       }
       verify(true, false);
+      // 仅有阅读器的窗口不得借用另一窗口的文献选择。
+      const alerts: string[] = [];
+      mainWin.alert = (message: string) => alerts.push(message);
+      mainWin.ZoteroPane = { getSelectedItems: () => [] };
+      (globalThis as any).Zotero.getActiveZoteroPane = () => {
+        throw new Error("must use the originating window");
+      };
+      const ccfPopup = itemMenu.children[0].children[0].children[1].children[0];
+      const diagnostics = ccfPopup.children.find((child) =>
+        child.attributes.get("label")?.includes("诊断"),
+      );
+      assert.ok(diagnostics);
+      diagnostics.dispatch("command");
+      assert.equal(alerts.length, 1);
       cas.checked = true;
       cas.dispatch("change");
       assert.deepEqual(JSON.parse(prefs.get(RECOGNITION_PROJECTS_KEY)!), { includeCCF: true, includeCAS: true });

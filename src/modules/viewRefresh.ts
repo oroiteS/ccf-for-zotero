@@ -17,11 +17,14 @@ export function setCCFSortColumnKey(key: string | undefined): void {
   ccfSortColumnKey = nextKey;
 }
 
+/** 收集所有已加载的资料库标签，旧版 Zotero 每个窗口只有一个列表。 */
 function getItemViews(): Set<any> {
   const views = new Set<any>();
   for (const win of Zotero.getMainWindows?.() || []) {
-    const view = (win as any).ZoteroPane?.itemsView;
-    if (view) views.add(view);
+    const pane = (win as any).ZoteroPane;
+    for (const library of pane?.libraryViews ?? [pane]) {
+      if (library?.itemsView) views.add(library.itemsView);
+    }
   }
   const activeView = Zotero.getActiveZoteroPane?.()?.itemsView;
   if (activeView) views.add(activeView);
@@ -236,11 +239,23 @@ function clearItemTreeRowCache(itemsView: any, ids: number[] | true): void {
 
 export function invalidateItemRows(targets: RefreshTarget[]): boolean {
   if (!targets.length) return false;
+  const itemIDs = collectTargetItemIDs(targets);
+  if (!itemIDs.size) return false;
+  const pane = Zotero.getActiveZoteroPane?.();
+  const activeView = pane?.itemsView;
+  // 旧版保持单视图快速路径。新版各标签分别缓存行，切换后也要显示最新结果。
+  if (pane && "libraryViews" in pane) {
+    for (const view of getItemViews()) {
+      if (view !== activeView) invalidateRowsInView(view, itemIDs);
+    }
+  }
+  return invalidateRowsInView(activeView, itemIDs);
+}
+
+/** 清除一个列表中目标条目的缓存，并重绘对应行。 */
+function invalidateRowsInView(itemsView: any, itemIDs: Set<string>): boolean {
   try {
-    const itemsView = Zotero.getActiveZoteroPane?.()?.itemsView as any;
     const tree = itemsView?.tree || itemsView?._tree;
-    const itemIDs = collectTargetItemIDs(targets);
-    if (itemIDs.size === 0) return false;
 
     // 重绘前先清行数据缓存，保证 dataProvider 被重新调用并读到新缓存。
     clearItemTreeRowCache(itemsView, toNumericItemIDs(itemIDs));
@@ -333,8 +348,15 @@ export function refreshItemsViewAndMaintainSelection(
   }
 }
 
+/** 用标签页和选中的分类树行识别当前视图，支持多选和同一分类的多个标签。 */
 export function getActiveViewIdentity(): string {
   const pane = Zotero.getActiveZoteroPane?.() as any;
+  if (pane?.getCollectionTreeRows) {
+    const rows = pane.getCollectionTreeRows();
+    return [pane.libraryView?.tabID, ...rows.map((row: { id: string }) => row.id)].join("|");
+  }
+
+  // 旧版仅能分别读取当前选中的文献库、分类、搜索和群组。
   let libraryID = "";
   let collectionID = "";
   let savedSearchID = "";

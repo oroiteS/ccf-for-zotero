@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  getActiveViewIdentity,
   invalidateItemRows,
   refreshAllItemTrees,
   refreshItemsViewAndMaintainSelection,
@@ -49,6 +50,36 @@ const waitForDebounce = () => new Promise<void>((resolve) => setTimeout(resolve,
 const CCF_KEY = "ccfForZoteroRank-ccf-for-zotero@nyaru177.github.io";
 
 describe("Zotero item view refresh helpers", () => {
+  it("refreshes every loaded Zotero 11 library tab once and skips reader-only windows", async () => {
+    const calls: string[] = [];
+    const view = (name: string) => ({
+      getRowIndexByID: () => 0,
+      invalidateRowCache: () => calls.push(name),
+      tree: { invalidateRow() {}, invalidate() {} },
+    });
+    const active = view("active");
+    const other = view("other");
+    const pane = {
+      itemsView: active,
+      libraryView: { tabID: "first" },
+      libraryViews: [{ itemsView: active }, { itemsView: other }, { itemsView: null }],
+      getCollectionTreeRows: () => [{ id: "C1" }, { id: "C2" }],
+    };
+    await withZoteroWindows([], async () => {
+      const zotero = (globalThis as any).Zotero;
+      zotero.getMainWindows = () => [{ ZoteroPane: pane }, { ZoteroPane: { libraryViews: [] } }];
+      zotero.getActiveZoteroPane = () => pane;
+      const identity = getActiveViewIdentity();
+      pane.libraryView.tabID = "second";
+      assert.notEqual(getActiveViewIdentity(), identity);
+      assert.equal(softRefreshItemsView([42]), true);
+      assert.deepEqual(calls.sort(), ["active", "other"]);
+      calls.length = 0;
+      refreshAllItemTrees();
+      assert.deepEqual(calls.sort(), ["active", "other"]);
+    });
+  });
+
   it("invalidates specific rows for small target sets", () => {
     const invalidatedRows: number[] = [];
     const itemsView = {

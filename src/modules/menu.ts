@@ -200,8 +200,9 @@ const casText = {
 const kindOrder: CCFKind[] = ["conference", "journal"];
 const rankOrder: CCFRank[] = ["A", "B", "C", "T1", "T2", "T3"];
 
-function getSelectedRegularItems(): Zotero.Item[] {
-  const items = Zotero.getActiveZoteroPane()?.getSelectedItems() || [];
+/** 只读取发出菜单命令的窗口，避免操作另一个窗口的选择。 */
+function getSelectedRegularItems(win: Window): Zotero.Item[] {
+  const items = (win as _ZoteroTypes.MainWindow).ZoteroPane?.getSelectedItems() || [];
   return items.filter((item) => item.isRegularItem());
 }
 
@@ -795,18 +796,18 @@ function applyPluginMenuIcon(menu: Element) {
 }
 
 async function refreshSelectedItems(win: Window) {
-  await refreshItemsWithProgress(win, getSelectedRegularItems());
+  await refreshItemsWithProgress(win, getSelectedRegularItems(win));
 }
 
 async function refreshSelectedUnknownNoneItems(win: Window) {
-  await refreshItemsWithProgress(win, getSelectedRegularItems(), {
+  await refreshItemsWithProgress(win, getSelectedRegularItems(win), {
     filterStatuses: ["unknown", "none"],
     noMatchedItemsMessage: text.noUnknownNoneSelection,
   });
 }
 
 async function clearSelectedCacheAndRefresh(win: Window) {
-  const items = getSelectedRegularItems();
+  const items = getSelectedRegularItems(win);
   if (items.length === 0) {
     alertUser(win, text.noSelection);
     return;
@@ -817,18 +818,18 @@ async function clearSelectedCacheAndRefresh(win: Window) {
 }
 
 async function refreshSelectedCASItems(win: Window) {
-  await refreshCASItemsWithProgress(win, getSelectedRegularItems());
+  await refreshCASItemsWithProgress(win, getSelectedRegularItems(win));
 }
 
 async function refreshSelectedCASUnknownNoneItems(win: Window) {
-  await refreshCASItemsWithProgress(win, getSelectedRegularItems(), {
+  await refreshCASItemsWithProgress(win, getSelectedRegularItems(win), {
     filterStatuses: ["unknown", "not-listed"],
     noMatchedItemsMessage: casText.noUnknownNoneSelection,
   });
 }
 
 async function clearSelectedCASCacheAndRefresh(win: Window) {
-  const items = getSelectedRegularItems();
+  const items = getSelectedRegularItems(win);
   if (items.length === 0) {
     alertUser(win, text.noSelection);
     return;
@@ -839,7 +840,7 @@ async function clearSelectedCASCacheAndRefresh(win: Window) {
 }
 
 function showSelectedDiagnostics(win: Window) {
-  const item = getSelectedRegularItems()[0];
+  const item = getSelectedRegularItems(win)[0];
   if (!item) {
     alertUser(win, text.noSelection);
     return;
@@ -849,7 +850,7 @@ function showSelectedDiagnostics(win: Window) {
 }
 
 async function showSelectedCASDiagnostics(win: Window) {
-  const item = getSelectedRegularItems()[0];
+  const item = getSelectedRegularItems(win)[0];
   if (!item) {
     alertUser(win, text.noSelection);
     return;
@@ -894,7 +895,7 @@ async function removeVenueExtraLines(items: Zotero.Item[]): Promise<void> {
 }
 
 async function selectManualVenue(win: Window) {
-  const items = getSelectedRegularItems();
+  const items = getSelectedRegularItems(win);
   if (items.length === 0) {
     alertUser(win, text.noSelection);
     return;
@@ -920,7 +921,7 @@ function setManualCASJournal(
 }
 
 async function selectManualCASJournal(win: Window) {
-  const items = getSelectedRegularItems();
+  const items = getSelectedRegularItems(win);
   if (items.length === 0) {
     alertUser(win, text.noSelection);
     return;
@@ -939,7 +940,7 @@ async function selectManualCASJournal(win: Window) {
 }
 
 function markSelectedCASNone(win: Window) {
-  const items = getSelectedRegularItems();
+  const items = getSelectedRegularItems(win);
   if (items.length === 0) {
     alertUser(win, text.noSelection);
     return;
@@ -995,7 +996,7 @@ function createManualVenueMenuItem(
   item.setAttribute("label", label);
   item.setAttribute("tooltiptext", venue.fullName);
   item.addEventListener("command", () => {
-    const items = getSelectedRegularItems();
+    const items = getSelectedRegularItems(win);
     if (items.length === 0) {
       alertUser(win, text.noSelection);
       return;
@@ -1148,7 +1149,7 @@ function appendCCFMenuSection(
 
   ccfPopup.appendChild(doc.createXULElement("menuseparator"));
   appendMenuItem(doc, ccfPopup, ccfMenuLabels.ignore, () => {
-    const items = getSelectedRegularItems();
+    const items = getSelectedRegularItems(win);
     if (items.length === 0) {
       alertUser(win, text.noSelection);
       return;
@@ -1158,7 +1159,7 @@ function appendCCFMenuSection(
     alertUser(win, text.ignoredDone(items.length));
   });
   appendMenuItem(doc, ccfPopup, ccfMenuLabels.restore, () => {
-    const items = getSelectedRegularItems();
+    const items = getSelectedRegularItems(win);
     if (items.length === 0) {
       alertUser(win, text.noSelection);
       return;
@@ -1219,7 +1220,7 @@ function appendCASRankingMenuSection(
 
   casPopup.appendChild(doc.createXULElement("menuseparator"));
   appendMenuItem(doc, casPopup, casMenuLabels.ignore, () => {
-    const items = getSelectedRegularItems();
+    const items = getSelectedRegularItems(win);
     if (items.length === 0) {
       alertUser(win, text.noSelection);
       return;
@@ -1229,7 +1230,7 @@ function appendCASRankingMenuSection(
     alertUser(win, casText.ignoredDone(items.length));
   });
   appendMenuItem(doc, casPopup, casMenuLabels.restore, () => {
-    const items = getSelectedRegularItems();
+    const items = getSelectedRegularItems(win);
     if (items.length === 0) {
       alertUser(win, text.noSelection);
       return;
