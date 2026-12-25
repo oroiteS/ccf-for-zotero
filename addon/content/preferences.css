@@ -1,4 +1,6 @@
 #ccf-init-root.ccf-preferences {
+  box-sizing: border-box;
+  min-width: 0;
   padding: 12px 16px 16px;
   color: -moz-DialogText;
   background: -moz-Dialog;
@@ -7,12 +9,55 @@
 
 #ccf-init-root .ccf-intro {
   max-width: 760px;
-  margin: 2px 0 14px;
+  margin: 2px 0 8px;
   color: GrayText;
   line-height: 1.45;
 }
 
+#ccf-init-root .ccf-tip {
+  max-width: 760px;
+  margin: 0 0 12px;
+  padding: 6px 10px;
+  color: -moz-DialogText;
+  background: ThreeDFace;
+  border-left: 3px solid Highlight;
+  border-radius: 3px;
+  font-size: 0.92em;
+  line-height: 1.4;
+}
+
+#ccf-init-root .ccf-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+#ccf-init-root .ccf-radio {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+#ccf-init-root .ccf-custom-panel {
+  margin: 6px 0 6px 22px;
+  padding: 8px 10px;
+  border: 1px dashed ThreeDShadow;
+  border-radius: 4px;
+}
+
+#ccf-init-root .ccf-custom-panel[hidden] {
+  display: none;
+}
+
+#ccf-init-root .ccf-suboptions {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid ThreeDShadow;
+}
+
 #ccf-init-root .ccf-section {
+  min-width: 0;
   max-width: 760px;
   margin: 0 0 12px;
   padding: 10px 12px 12px;
@@ -26,18 +71,17 @@
 }
 
 #ccf-init-root .ccf-field {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(5em, 8em) minmax(0, 1fr);
   align-items: center;
   gap: 12px;
-  min-height: 28px;
-}
-
-#ccf-init-root .ccf-field-label {
-  min-width: 170px;
+  min-height: 32px;
 }
 
 #ccf-init-root .ccf-select {
-  min-width: 270px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   min-height: 26px;
   padding: 3px 6px;
   color: -moz-FieldText;
@@ -73,6 +117,7 @@
 }
 
 #ccf-init-root .ccf-check {
+  flex: none;
   width: 15px;
   height: 15px;
   margin: 0;
@@ -80,6 +125,7 @@
 
 #ccf-init-root .ccf-select:focus,
 #ccf-init-root .ccf-check:focus,
+#ccf-init-root .ccf-radio:focus,
 #ccf-init-root .ccf-button:focus {
   outline: 2px solid Highlight;
   outline-offset: 1px;
@@ -87,9 +133,16 @@
 
 #ccf-init-root .ccf-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   max-width: 760px;
-  margin: 2px 0 4px;
+  margin: 8px 0 4px;
+}
+
+#ccf-init-root .ccf-inline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
 }
 
 #ccf-init-root .ccf-button {
@@ -114,7 +167,6 @@
 }
 
 #ccf-init-root .ccf-validation {
-  min-height: 1.3em;
   max-width: 760px;
   margin: 4px 0 10px;
   color: #a33a20;
@@ -122,8 +174,8 @@
 
 #ccf-init-root .ccf-progress-section {
   max-width: 760px;
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid ThreeDShadow;
 }
 
@@ -162,6 +214,13 @@
   white-space: nowrap;
 }
 
+#ccf-init-root .ccf-progress-section[data-status="error"] .ccf-detail,
+#ccf-init-root .ccf-progress-section[data-status="completed"] .ccf-detail,
+#ccf-init-root .ccf-progress-section[data-status="cancelled"] .ccf-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 #ccf-init-root .ccf-progress {
   display: block;
   width: 100%;
@@ -180,26 +239,18 @@
   line-height: 1.4;
 }
 
-@media (max-width: 620px) {
+#ccf-init-root .ccf-progress[hidden],
+#ccf-init-root .ccf-stage-line[hidden],
+#ccf-init-root .ccf-summary:empty,
+#ccf-init-root .ccf-validation:empty {
+  display: none;
+}
+
+@media (max-width: 480px) {
   #ccf-init-root .ccf-field {
-    align-items: stretch;
-    flex-direction: column;
+    grid-template-columns: minmax(0, 1fr);
     gap: 4px;
-  }
-
-  #ccf-init-root .ccf-field-label {
-    min-width: 0;
-  }
-
-  #ccf-init-root .ccf-select {
-    min-width: 0;
-    width: 100%;
-  }
-
-  #ccf-init-root .ccf-status-line {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 2px;
+    margin-bottom: 6px;
   }
 
   #ccf-init-root .ccf-stage-line {
@@ -209,7 +260,6 @@
     gap: 2px;
   }
 
-  #ccf-init-root .ccf-progress-value,
   #ccf-init-root .ccf-detail {
     text-align: left;
     white-space: normal;

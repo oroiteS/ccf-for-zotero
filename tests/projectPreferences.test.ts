@@ -26,6 +26,10 @@ class FakeElement {
     child.parentElement = this;
     return old;
   }
+  remove() {
+    const siblings = this.parentElement?.children;
+    if (siblings) siblings.splice(siblings.indexOf(this), 1);
+  }
   dispatch(name: string) { this.listeners.get(name)?.({ target: this, currentTarget: this }); }
 }
 
@@ -71,11 +75,12 @@ describe("recognition project preferences", () => {
         for (const menu of [itemMenu, toolsMenu]) {
           assert.equal(menu.children.length, 1, "menu root is replaced, not duplicated");
           const popup = menu.children[0].children[0];
-          const labels = popup.children.map((child) => child.attributes.get("label"));
+          const labels = popup.children.map((child) => child.attributes.get("label")).filter(Boolean);
           assert.deepEqual(labels, [
-            "初始化与后台任务",
+            ...(includeCCF && includeCAS ? ["刷新所选条目的 CCF 和 CAS", "只刷新待确认（Unknown / None）"] : []),
             ...(includeCCF ? ["CCF 分级"] : []),
             ...(includeCAS ? ["CAS 中科院分区"] : []),
+            "打开 CCF/CAS 设置...", "后台任务控制",
           ]);
         }
       }
@@ -87,7 +92,7 @@ describe("recognition project preferences", () => {
       (globalThis as any).Zotero.getActiveZoteroPane = () => {
         throw new Error("must use the originating window");
       };
-      const ccfPopup = itemMenu.children[0].children[0].children[1].children[0];
+      const ccfPopup = itemMenu.children[0].children[0].children[0].children[0];
       const diagnostics = ccfPopup.children.find((child) =>
         child.attributes.get("label")?.includes("诊断"),
       );

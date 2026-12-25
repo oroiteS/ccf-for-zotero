@@ -6,6 +6,33 @@ export type CCFRank = "A" | "B" | "C" | "T1" | "T2" | "T3";
  * 等）时递增；storage 落盘与重算过滤都依赖它做旧缓存迁移。
  */
 export const ITEM_STATE_VERSION = 2;
+export type VenueTrackType =
+  | "main"
+  | "findings"
+  | "workshop"
+  | "short"
+  | "demo"
+  | "industry"
+  | "extended"
+  | "unknown";
+
+export type NonMainDisplayMode = "strict" | "enhanced" | "custom";
+export type CustomTrackPolicy = "downgrade-1" | "tag-only" | "strict-none";
+
+export interface CustomTrackPolicies {
+  findings: CustomTrackPolicy;
+  workshop: CustomTrackPolicy;
+  short: CustomTrackPolicy;
+  demo: CustomTrackPolicy;
+}
+
+export interface NonMainDisplaySettings {
+  nonMainDisplayMode: NonMainDisplayMode;
+  customTrackPolicies: CustomTrackPolicies;
+  distinguishNonMainInList: boolean;
+  showParentVenueInTooltip: boolean;
+  includeNonMainInSort: boolean;
+}
 
 export interface CCFVenue {
   kind: CCFKind;
@@ -39,6 +66,16 @@ export interface ItemRankState {
   status: RankStatus;
   source: "auto" | "manual";
   rank?: CCFRank;
+  officialRank?: CCFRank;
+  parentRank?: CCFRank;
+  parentAbbr?: string;
+  parentFullName?: string;
+  parentCategory?: string;
+  trackType?: VenueTrackType;
+  conflictReason?: "ambiguous" | "parent-conflict";
+  candidateNames?: string[];
+  evidence?: string[];
+  secondaryCatalog?: string;
   abbr?: string;
   fullName?: string;
   category?: string;
@@ -77,6 +114,8 @@ export interface VenueResolution {
    * 都可以作为条目级年份合并（优先级低于 Extra 手动标注年份）。
    */
   anthologyYear?: string;
+  itemType: string;
+  preprintPlatform?: string;
 }
 
 export interface MatchResult {
@@ -84,6 +123,16 @@ export interface MatchResult {
   source: "auto" | "manual";
   venueText?: string;
   rank?: CCFRank;
+  officialRank?: CCFRank;
+  parentRank?: CCFRank;
+  parentAbbr?: string;
+  parentFullName?: string;
+  parentCategory?: string;
+  trackType?: VenueTrackType;
+  conflictReason?: "ambiguous" | "parent-conflict";
+  candidateNames?: string[];
+  evidence?: string[];
+  secondaryCatalog?: string;
   abbr?: string;
   fullName?: string;
   category?: string;
@@ -93,6 +142,7 @@ export interface MatchResult {
   matchMethod?: string;
   /** 命中候选自带的年份标注；与条目 Date 字段无关。 */
   year?: string;
+  yearSource?: "proceedings-doi";
   /** 条目带 arXiv/preprint 信号且产生了 venue 判定；此时 Date 是提交日，不代表录取届次。 */
   preprintSignal?: boolean;
 }

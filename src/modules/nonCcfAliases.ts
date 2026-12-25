@@ -6,6 +6,10 @@ function pickYear(value: string): string | undefined {
 
 const knownNonCcfConferences = [
   { abbr: "COLM", fullName: "Conference on Language Modeling" },
+  {
+    abbr: "ICTIR",
+    fullName: "International ACM SIGIR Conference on Innovative Concepts and Theories in Information Retrieval",
+  },
 ];
 const conferenceEditionPrefix =
   /^(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth) /;
@@ -100,6 +104,13 @@ const aliasRules: Array<{ alias: string; patterns: RegExp[] }> = [
     patterns: [/^frontiers in artificial intelligence$/i],
   },
   {
+    alias: "IJMLC",
+    patterns: [
+      /^international journal of machine learning (?:and|&) cybernetics$/i,
+      /^int\.? j\.? mach\.? learn\.? (?:(?:and|&) )?cyber(?:n)?\.?$/i,
+    ],
+  },
+  {
     alias: "IJMIR",
     patterns: [/international journal of multimedia information retrieval/i],
   },
@@ -137,6 +148,20 @@ const aliasRules: Array<{ alias: string; patterns: RegExp[] }> = [
   },
 ];
 
+/** 仅在目录外长会议名末尾提取明确的括号简称，不把展示缩写送回匹配器。 */
+function trailingConferenceAbbr(value: string): string | undefined {
+  if (value.length < 35 || !/\b(?:conference|symposium|congress|meeting)\b/i.test(value)) {
+    return undefined;
+  }
+  const match = value.match(/\(([A-Z]{3,14})\)\.?$/);
+  if (!match) return undefined;
+  // 仅接受与全称末尾各实词首字母一致的简称，排除城市、出版商和其他注释。
+  const initials = value.slice(0, match.index)
+    .replace(/\b(?:the|of|on|and|in|for|to|with|at)\b/gi, " ")
+    .match(/\b[A-Za-z]/g)?.join("").toUpperCase();
+  return initials?.endsWith(match[1]) ? match[1] : undefined;
+}
+
 export function formatNonCcfVenueText(value?: string): string {
   const original = value?.replace(/\s+/g, " ").trim();
   if (!original) return "Venue";
@@ -148,5 +173,5 @@ export function formatNonCcfVenueText(value?: string): string {
   if (findings) return findings;
 
   const matched = aliasRules.find((rule) => includesAny(original, rule.patterns));
-  return matched?.alias || original;
+  return matched?.alias || trailingConferenceAbbr(original) || original;
 }

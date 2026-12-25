@@ -75,6 +75,12 @@ export const ccfVenueAugmentations: Record<string, string[]> = {
     "KDD",
     "SIGKDD",
   ],
+  "ECML-PKDD": [
+    "ECML PKDD",
+    "Machine Learning and Knowledge Discovery in Databases. Research Track",
+    "European Conference on Machine Learning and Knowledge Discovery in Databases",
+    "Joint European Conference on Machine Learning and Knowledge Discovery in Databases",
+  ],
   "International ACM SIGIR Conference on Research and Development in Information Retrieval": [
     "ACM SIGIR Conference on Research and Development in Information Retrieval",
     "Research and Development in Information Retrieval",

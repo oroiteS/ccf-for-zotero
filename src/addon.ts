@@ -12,6 +12,14 @@ import {
   openPreferencesPane,
   InitializationPreferencesAPI,
 } from "./modules/preferences";
+import {
+  clearAutoCaches,
+  getCacheStatistics,
+  getCatalogInfo,
+  getPluginSettings,
+  subscribeCacheChanges,
+  updatePluginSettings,
+} from "./modules/pluginPrefs";
 import { createZToolkit } from "./utils/ztoolkit";
 
 class Addon {
@@ -42,6 +50,12 @@ class Addon {
       startInitialization,
       cancelInitialization,
       getSelectedInitializationItemCount,
+      getPluginSettings,
+      updatePluginSettings,
+      getCacheStatistics,
+      clearAutoCaches,
+      getCatalogInfo,
+      subscribeCacheChanges,
       openPreferences: openPreferencesPane,
     };
   }

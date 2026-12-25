@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
+import { config } from "../package.json";
 import {
   formatColumnDataForState,
   registerCCFColumn,
@@ -14,6 +15,7 @@ import {
   matchCandidates,
 } from "../src/modules/matcher";
 import {
+  openManualVenueSelector,
   searchVenueOptions,
   venueToManualResult,
 } from "../src/modules/manualSelector";
@@ -25,13 +27,22 @@ import {
   ITEM_STATE_VERSION,
   needsRankRecompute,
   refreshItemsRank,
+  resolveItemRank,
 } from "../src/modules/rankService";
-import { clearStorageMemoryCache, getStoredState } from "../src/modules/storage";
+import {
+  clearStorageMemoryCache,
+  getStoredState,
+  ignoreItems,
+  saveManualMatch,
+} from "../src/modules/storage";
 import {
   getItemInputFingerprint,
   resolveItemMatch,
   resolveVenueCandidates,
 } from "../src/modules/venueResolver";
+import { testManualSelectorDialog } from "./manualSelectorDialogMock";
+
+const STORE_KEY = `${config.prefsPrefix}.itemState`;
 
 function makeItem(
   fields: Record<string, string>,
@@ -51,7 +62,7 @@ function makeItem(
 describe("local CCF matcher", () => {
   it("loads the CCF catalog", () => {
     assert.equal(getVenueCount(), 750);
-    assert.match(getMatcherVersion(), /^0\.1\.21/);
+    assert.match(getMatcherVersion(), /^0\.2\.27/);
   });
 
   const cases: Array<[string, string, string]> = [
@@ -316,6 +327,67 @@ describe("local CCF matcher", () => {
     assert.equal(result.status, "preprint");
   });
 
+  it("rejects conflicting explicit abbreviations and journal title types", () => {
+    for (const publicationTitle of [
+      "Transactions on Machine Learning Research (TMLR)",
+      "Transactions on Machine Learning Research",
+      "Transactions on Machine Learning Research (2024)",
+      "Journal of Machine Learning Research (TMLR)",
+      "Annals of Machine Learning Research",
+      "Machine Learning Research Letters",
+    ]) {
+      const result = resolveItemRank(makeItem({ publicationTitle }, "journalArticle"));
+      assert.equal(result.status, "none", publicationTitle);
+      assert.equal(result.venueText, publicationTitle);
+    }
+    assert.equal(findVenue("Journal of Machine Learning Research (2024)", "journal")?.abbr, "JMLR");
+    assert.equal(findVenue("Journal of Machine Learning Research (JMLR)", "journal")?.abbr, "JMLR");
+  });
+
+  it("preserves the formal venue when published articles still carry arXiv metadata", () => {
+    const arXivMetadata = {
+      extra: "arXiv:2409.00123\nPublication: arXiv preprint arXiv:2409.00123",
+      repository: "arXiv",
+      url: "https://arxiv.org/abs/2409.00123",
+    };
+    const publicationTitle = "IACR Communications in Cryptology";
+    const journal = makeItem({ ...arXivMetadata, publicationTitle }, "journalArticle");
+    const conference = makeItem({
+      ...arXivMetadata,
+      conferenceName: "Conference on Extremely Local Experiments",
+    });
+    assert.equal(resolveItemRank(journal).status, "none");
+    assert.equal(resolveItemRank(journal).venueText, publicationTitle);
+    assert.equal(resolveItemRank(conference).status, "none");
+    assert.equal(resolveItemRank(conference).matchedField, "conferenceName");
+    assert.equal(resolveItemRank(makeItem({
+      ...arXivMetadata, DOI: "10.5555/example",
+    })).status, "unknown");
+  });
+
+  it("recognizes preprint types and platforms without mistaking a paper-title suffix for a venue", () => {
+    for (const [type, fields, expected] of [
+      ["preprint", {}, undefined],
+      ["journalArticle", { publicationTitle: "arXiv preprint arXiv:2409.00123" }, "arXiv"],
+      ["journalArticle", { publicationTitle: "bioRxiv" }, "bioRxiv"],
+      ["journalArticle", { repository: "medRxiv" }, "medRxiv"],
+      ["preprint", { url: "https://chemrxiv.org/engage/chemrxiv/article-details/1234" }, "ChemRxiv"],
+      ["journalArticle", { publicationTitle: "SSRN" }, "SSRN"],
+    ] as Array<[string, Record<string, string>, string | undefined]>) {
+      const result = resolveItemRank(makeItem({ title: "A paper (ICML)", ...fields }, type));
+      assert.equal(result.status, "preprint", expected || type);
+      assert.equal(result.venueText, expected);
+    }
+  });
+
+  it("only extracts trailing title abbreviations for publication item types", () => {
+    for (const type of ["report", "webpage", "book"]) {
+      assert.equal(resolveItemRank(makeItem({ title: "A paper (ICML)" }, type)).status, "unknown");
+    }
+    assert.equal(resolveItemRank(makeItem({ title: "A paper (ICML) with more text" })).status, "unknown");
+    assert.equal(resolveItemRank(makeItem({ title: "A paper (ICML)" })).abbr, "ICML");
+  });
+
   it("returns unknown when there is no venue or preprint signal", () => {
     const result = matchCandidates([], false);
     assert.equal(result.status, "unknown");
@@ -567,6 +639,10 @@ describe("local CCF matcher", () => {
 
   it("shortens common non-CCF venue labels without changing rank state", () => {
     const cases: Array<[string, string]> = [
+      ["International Journal of Machine Learning and Cybernetics", "IJMLC"],
+      ["Int. J. Mach. Learn. & Cyber.", "IJMLC"],
+      ["Int. J. Mach. Learn. Cybern.", "IJMLC"],
+      ["Proceedings of the International Conference on Example Methods (ICEM)", "ICEM"],
       ["Conference on Language Modeling", "COLM"],
       ["First Conference on Language Modeling", "COLM"],
       ["Proceedings of the 3rd Conference on Language Modeling (COLM)", "COLM"],
@@ -594,6 +670,39 @@ describe("local CCF matcher", () => {
 
     for (const [input, alias] of cases) {
       assert.equal(formatNonCcfVenueText(input), alias);
+    }
+    for (const name of [
+      "Proceedings of the International Conference on Example Methods (IEEE)",
+      "Proceedings of the International Conference on Example Methods (2026)",
+      "International Journal of Machine Learning and Computing",
+    ]) {
+      assert.equal(formatNonCcfVenueText(name), name);
+    }
+  });
+
+  it("keeps long IJMLC and ICTIR names in tooltips and diagnostics without assigning a rank", () => {
+    const journal = "International Journal of Machine Learning and Cybernetics";
+    const conference = "Proceedings of the 2025 International ACM SIGIR Conference on Innovative Concepts and Theories in Information Retrieval";
+    for (const [item, original, expected] of [
+      [makeItem({
+        publicationTitle: journal, journalAbbreviation: "Int. J. Mach. Learn. & Cyber.",
+        date: "2024-09-01", DOI: "10.1007/s13042-024-02123-5",
+      }, "journalArticle"), journal, "IJMLC 2024"],
+      ...[conference, conference + " (ICTIR)"].map(name => [
+        makeItem({ proceedingsTitle: name, date: "七月 18, 2025", DOI: "10.1145/3731120.3744595" }),
+        name, "ICTIR 2025",
+      ] as const),
+    ] as const) {
+      const state = getDisplayState(item);
+      assert.equal(state.status, "none", original);
+      assert.equal(state.rank, undefined);
+      const data = formatColumnDataForState(state, { style: "compact", year: expected.slice(-4) });
+      const badge = unpackColumnData(data);
+      assert.equal(badge.display, "None|" + expected);
+      assert.ok(badge.title.includes(original));
+      const report = formatItemDiagnostics(item);
+      assert.ok(report.includes("结果：CCF None | " + expected + "\n"), report);
+      assert.ok(report.includes("来源文本：" + original));
     }
   });
 
@@ -872,12 +981,44 @@ describe("local CCF matcher", () => {
     const tosem = searchVenueOptions("softw methodol", { kind: "journal" })[0]
       ?.venue;
     assert.equal(tosem?.abbr, "TOSEM");
+    assert.equal(
+      searchVenueOptions("multimedia", { kind: "conference" })[0]?.venue.abbr,
+      "ACM MM",
+    );
+    assert.equal(
+      searchVenueOptions("Chinese Journal", { kind: "journal" })[0]?.venue.abbr,
+      "Chinese Journal of Electronics",
+    );
+    assert.equal(searchVenueOptions("ACL")[0]?.venue.abbr, "ACL");
 
     const theoryOptions = searchVenueOptions("theory", { kind: "conference" }, 20);
     assert.equal(
       theoryOptions.some((option) => option.venue.category === "计算机科学理论"),
       true,
     );
+  });
+
+  it("returns no CCF candidates without title, abbreviation, or category evidence", () => {
+    for (const query of [
+      "Transactions on Machine Learning Research",
+      "TMLR",
+      "IACR Communications in Cryptology",
+      "definitely-nonexistent-venue",
+      "no-such-venue-xyz",
+    ]) {
+      assert.deepEqual(searchVenueOptions(query), [], query);
+    }
+  });
+
+  testManualSelectorDialog({
+    prefix: "ccf",
+    open: openManualVenueSelector,
+    missingQuery: "TMLR",
+    broadQuery: "multimedia",
+    exactQuery: "ACL",
+    exactTitle: "Annual Meeting of the Association for Computational Linguistics",
+    title: (venue) => venue.fullName,
+    filterCount: 3,
   });
 
   it("parses the Zotero prefs state store once per session", () => {
@@ -901,9 +1042,9 @@ describe("local CCF matcher", () => {
     const originalZotero = (globalThis as any).Zotero;
     (globalThis as any).Zotero = {
       Prefs: {
-        get() {
+        get(key: string) {
           getCalls += 1;
-          return rawStore;
+          return key === STORE_KEY ? rawStore : undefined;
         },
         set() {},
       },
@@ -914,7 +1055,7 @@ describe("local CCF matcher", () => {
       const item = { libraryID: 1, id: 100 } as Zotero.Item;
       assert.equal(getStoredState(item)?.abbr, "ACL");
       assert.equal(getStoredState(item)?.abbr, "ACL");
-      assert.equal(getCalls, 1);
+      assert.equal(getCalls, 2);
     } finally {
       clearStorageMemoryCache();
       (globalThis as any).Zotero = originalZotero;
@@ -952,9 +1093,9 @@ describe("local CCF matcher", () => {
     const originalZotero = (globalThis as any).Zotero;
     (globalThis as any).Zotero = {
       Prefs: {
-        get() {
+        get(key: string) {
           getCalls += 1;
-          return rawStore;
+          return key === STORE_KEY ? rawStore : undefined;
         },
         set() {
           setCalls += 1;
@@ -982,7 +1123,7 @@ describe("local CCF matcher", () => {
       const manual = getStoredState({ libraryID: 1, id: 102 } as Zotero.Item);
       assert.equal(manual?.source, "manual");
       assert.equal(manual?.abbr, "NAACL");
-      assert.equal(getCalls, 1);
+      assert.equal(getCalls, 2);
       assert.equal(setCalls, 0);
     } finally {
       clearStorageMemoryCache();
@@ -996,9 +1137,9 @@ describe("local CCF matcher", () => {
     const originalZotero = (globalThis as any).Zotero;
     (globalThis as any).Zotero = {
       Prefs: {
-        get() {
+        get(key: string) {
           getCalls += 1;
-          return "";
+          return key === STORE_KEY ? "" : undefined;
         },
         set() {
           setCalls += 1;
@@ -1014,7 +1155,7 @@ describe("local CCF matcher", () => {
       assert.equal(state.status, "matched");
       assert.equal(state.rank, "A");
       assert.equal(state.abbr, "ACL");
-      assert.equal(getCalls, 1);
+      assert.equal(getCalls, 2);
       assert.equal(setCalls, 0);
     } finally {
       clearStorageMemoryCache();
@@ -1028,9 +1169,9 @@ describe("local CCF matcher", () => {
     const originalZotero = (globalThis as any).Zotero;
     (globalThis as any).Zotero = {
       Prefs: {
-        get() {
+        get(key: string) {
           getCalls += 1;
-          return "";
+          return key === STORE_KEY ? "" : undefined;
         },
         set() {
           setCalls += 1;
@@ -1048,7 +1189,7 @@ describe("local CCF matcher", () => {
       const state = getDisplayState(item, { computeIfMissing: false });
       assert.equal(state.status, "unknown");
       assert.equal(state.matchMethod, "无有效缓存；未在列排序路径即时计算");
-      assert.equal(getCalls, 1);
+      assert.equal(getCalls, 2);
       assert.equal(setCalls, 0);
     } finally {
       clearStorageMemoryCache();
@@ -1340,6 +1481,44 @@ describe("local CCF matcher", () => {
     }
   });
 
+  it("protects manual matches and ignored items during batch refresh and before a pending save", async (t) => {
+    const prefs = new Map<string, string>();
+    const set = t.mock.fn((key: string, value: string) => prefs.set(key, value));
+    const originalZotero = (globalThis as any).Zotero;
+    (globalThis as any).Zotero = {
+      Prefs: { get: (key: string) => prefs.get(key), set },
+    };
+    clearStorageMemoryCache();
+    try {
+      const manual = makeItem({ proceedingsTitle: "ACL" }, "conferencePaper", 210);
+      const ignored = makeItem({ proceedingsTitle: "ACL" }, "conferencePaper", 211);
+      const pending = makeItem({ proceedingsTitle: "ACL" }, "conferencePaper", 212);
+      saveManualMatch(manual, { status: "matched", source: "manual", abbr: "EMNLP" });
+      ignoreItems([ignored]);
+      const writes = set.mock.callCount();
+      const protectedResult = await refreshItemsRank([manual, ignored]);
+      assert.equal(protectedResult.cancelled, false);
+      assert.deepEqual(protectedResult.entries, []);
+      assert.equal(set.mock.callCount(), writes);
+
+      await refreshItemsRank([pending], {
+        saveBatchSize: 50,
+        onProgress: () => ignoreItems([pending]),
+      });
+      assert.equal(set.mock.callCount(), writes + 1);
+      assert.equal(getStoredState(manual)?.abbr, "EMNLP");
+      assert.equal(getStoredState(ignored)?.status, "ignored");
+      assert.equal(getStoredState(pending)?.status, "ignored");
+
+      await refreshItemsRank([manual, ignored], { preserveManual: false });
+      assert.equal(getStoredState(manual)?.abbr, "ACL");
+      assert.equal(getStoredState(ignored)?.source, "auto");
+    } finally {
+      clearStorageMemoryCache();
+      (globalThis as any).Zotero = originalZotero;
+    }
+  });
+
   it("cancels batch refresh after saving completed entries", async () => {
     let cancelled = false;
     let rawStore = "";
@@ -1541,7 +1720,21 @@ describe("local CCF matcher", () => {
     }
   });
 
-  it("renders diagnostics without writing Zotero metadata", () => {
+  function mockDiagnosticPrefs(t: TestContext) {
+    const originalZotero = (globalThis as any).Zotero;
+    const prefs = new Map<string, string>();
+    const set = t.mock.fn((key: string, value: string) => prefs.set(key, value));
+    (globalThis as any).Zotero = { Prefs: { get: (key: string) => prefs.get(key), set } };
+    clearStorageMemoryCache();
+    t.after(() => {
+      clearStorageMemoryCache();
+      (globalThis as any).Zotero = originalZotero;
+    });
+    return set;
+  }
+
+  it("renders diagnostics without writing Zotero metadata", (t) => {
+    const set = mockDiagnosticPrefs(t);
     const output = formatItemDiagnostics(
       makeItem({
         DOI: "10.18653/v1/2026.acl-long.293",
@@ -1556,9 +1749,14 @@ describe("local CCF matcher", () => {
     assert.match(output, /命中字段：identifier:acl-anthology/);
     assert.match(output, /匹配规则：ACL Anthology DOI\/URL 线索/);
     assert.match(output, /候选 venue/);
+    assert.match(output, /当前缓存状态：无缓存/);
+    assert.match(output, /当前列显示：Unknown（unknown，来源 auto，目录版本 /);
+    assert.match(output, /当前列显示与即时重算结果不一致/);
+    assert.equal(set.mock.callCount(), 0);
   });
 
-  it("renders diagnostics for CCF high-quality Chinese journal matches", () => {
+  it("renders diagnostics for CCF high-quality Chinese journal matches", (t) => {
+    mockDiagnosticPrefs(t);
     const output = formatItemDiagnostics(
       makeItem({ publicationTitle: "电子学报" }, "journalArticle"),
     );
@@ -1644,5 +1842,20 @@ describe("local CCF matcher", () => {
       );
       assert.equal(match?.rank, "A");
     }
+  });
+
+  it("renders the current CCF manual assignment beside a fresh automatic result", (t) => {
+    const set = mockDiagnosticPrefs(t);
+    const item = makeItem({ proceedingsTitle: "ICML" });
+    const venue = searchVenueOptions("ACL")[0].venue;
+    saveManualMatch(item, venueToManualResult(venue));
+    const writes = set.mock.callCount();
+    const output = formatItemDiagnostics(item);
+    assert.match(output, /当前缓存状态：CCF A \| ACL（matched，来源 manual，目录版本 /);
+    assert.match(output, /当前列显示：CCF A \| ACL/);
+    assert.match(output, /即时重算（来源 auto，目录版本 /);
+    assert.match(output, /结果：CCF A \| ICML/);
+    assert.match(output, /当前列显示与即时重算结果不一致/);
+    assert.equal(set.mock.callCount(), writes);
   });
 });

@@ -1,21 +1,53 @@
-import ccfData from "../data/ccf-2026.json";
-import highQualityJournalData from "../data/ccf-high-quality-journals-2025.json";
 import { ccfVenueAugmentations } from "../data/ccfVenueAugmentations";
 import { matchKnownNonCcfConference } from "./nonCcfAliases";
+import ccfData from "../data/ccf-2026.json";
+import highQualityJournalData from "../data/ccf-high-quality-journals-2025.json";
+import { getPreprintPlatform, isFormalVenueCandidate } from "./venueResolver";
 import {
   CCFDataFile,
   CCFKind,
   CCFVenue,
   MatchResult,
   VenueCandidate,
+  VenueResolution,
+  VenueTrackType,
 } from "./types";
+
+interface SearchableAlias {
+  normalizedText: string;
+  normalizedAbbr: string;
+  isCjk: boolean;
+  regex?: RegExp;
+}
 
 interface IndexedVenue {
   venue: CCFVenue;
   normalizedFullName: string;
+  fullNameWordCount: number;
+  fullNameParentheticals: Set<string>;
   aliases: string[];
+  compactAliases: Set<string>;
+  searchableAliases: SearchableAlias[];
   meaningfulTokens: Set<string>;
+  strictMarkers: Set<string>;
+  indexedJournalType?: string;
+  secondaryCatalogLabel?: string;
 }
+
+interface CandidateFeatures {
+  candidate: string;
+  normalizedCandidate: string;
+  candidateAbbr: string;
+  tokens: Set<string>;
+  journalType?: string;
+  strictMarkers: Set<string>;
+}
+
+type NonMainTrackType = Exclude<VenueTrackType, "main" | "unknown">;
+
+type LookupOutcome =
+  | { kind: "match"; result: MatchResult; tier: number }
+  | { kind: "ambiguous"; candidates: CCFVenue[]; venueText: string };
 
 const internationalData = ccfData as CCFDataFile;
 const chineseJournalData = highQualityJournalData as CCFDataFile;
@@ -25,7 +57,10 @@ const data: CCFDataFile = {
   source: `${internationalData.source}; ${chineseJournalData.source}`,
   venues: [...internationalData.venues, ...chineseJournalData.venues],
 };
-const MATCHER_VERSION = "0.1.21-colm";
+const MATCHER_VERSION = "0.2.27-venue-evidence";
+const MAX_LOOKUP_CACHE_SIZE = 2048;
+
+const journalTypes = /\b(journal|transactions|letters|annals|bulletin|magazine)\b/;
 
 const genericTokens = new Set([
   "acm",
@@ -48,9 +83,7 @@ const genericTokens = new Set([
 ]);
 
 const tokenExpansions: Record<string, string> = {
-  adv: "advances",
-  advances: "advances",
-  advanced: "advanced",
+  adv: "advanced",
   anal: "analysis",
   artif: "artificial",
   autom: "automation",
@@ -62,24 +95,75 @@ const tokenExpansions: Record<string, string> = {
   digit: "digital",
   electr: "electrical",
   eng: "engineering",
-  inf: "information",
-  inform: "information",
   int: "international",
   intell: "intelligence",
   lang: "language",
   linguist: "linguistics",
   mach: "machine",
-  proc: "proceedings",
-  process: "processing",
-  res: "research",
+  proc: "processing",
   robot: "robotics",
   secur: "security",
-  soc: "society",
   softw: "software",
   syst: "systems",
   technol: "technology",
   trans: "transactions",
 };
+
+const trackPriority: NonMainTrackType[] = [
+  "findings",
+  "workshop",
+  "extended",
+  "demo",
+  "industry",
+  "short",
+];
+
+const trackLabels: Record<NonMainTrackType, string> = {
+  findings: "Findings",
+  workshop: "Workshop",
+  extended: "Extended Abstract",
+  demo: "Demo",
+  industry: "Industry",
+  short: "Short Paper",
+};
+
+const workshopParentMap: Record<string, string> = {
+  CVPRW: "CVPR",
+  ICCVW: "ICCV",
+  ECCVW: "ECCV",
+  WACVW: "WACV",
+  AAAIW: "AAAI",
+  ICMLW: "ICML",
+  NEURIPSW: "NeurIPS",
+  NIPSW: "NeurIPS",
+  ACLW: "ACL",
+  EMNLPW: "EMNLP",
+  NAACLW: "NAACL",
+  EACLW: "EACL",
+  COLINGW: "COLING",
+};
+
+const FIELD_RANK: Record<string, number> = {
+  proceedingsTitle: 50,
+  conferenceName: 50,
+  publicationTitle: 50,
+  journalAbbreviation: 45,
+  seriesTitle: 40,
+  extra: 35,
+  "identifier:acl-anthology": 32,
+  identifier: 30,
+  "identifier:doi-prefix": 20,
+  title: 5,
+};
+
+function getFieldPriority(field: string): number {
+  if (field in FIELD_RANK) return FIELD_RANK[field];
+  if (field.endsWith(":abbr")) {
+    const base = field.slice(0, -5);
+    return (FIELD_RANK[base] || 20) - 8;
+  }
+  return 15;
+}
 
 function expandVenueTokens(value: string): string {
   return value
@@ -106,6 +190,14 @@ function normalizeAbbr(value: string): string {
     .toUpperCase()
     .replace(/[“”"'’`]/g, "")
     .replace(/[^A-Z0-9+/\-\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripYearOnly(value: string): string {
+  return value
+    .replace(/^\d{4}\s+/, "")
+    .replace(/\s+20\d{2}\s*$/, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -138,14 +230,50 @@ function stripBoilerplate(value: string): string {
   return cleaned;
 }
 
+const nonMainConfPattern =
+  "(?:cvpr|iccv|eccv|wacv|aaai|icml|neurips|nips|acl|emnlp|naacl|eacl|coling)";
+const workshopTokenRe = new RegExp(
+  `(?:^|[^a-z0-9])(?:${nonMainConfPattern}(?:[-_]?\\d{4})?[-_]?w\\d*|${nonMainConfPattern}w[-_]?\\d{4})(?=$|[^a-z0-9])`,
+  "i",
+);
+
+export function detectTrackType(value: string): NonMainTrackType | undefined {
+  if (!value) return undefined;
+  const normalized = normalizeText(value);
+  if (/\bfindings\b/.test(normalized)) return "findings";
+  if (/\bworkshops?\b/.test(normalized) || workshopTokenRe.test(value)) {
+    return "workshop";
+  }
+  if (/\b(?:extended abstracts?|companion|adjunct)\b/.test(normalized)) {
+    return "extended";
+  }
+  if (/\b(?:system demonstrations?|demonstrations? track|demo(?: track| papers?| session)?)\b/.test(normalized)) {
+    return "demo";
+  }
+  if (/\bindustr(?:y|ial) track\b/.test(normalized)) {
+    return "industry";
+  }
+  if (/\bshort (?:papers?|track)\b/.test(normalized)) {
+    return "short";
+  }
+  return undefined;
+}
+
 function getStrictNonMainMarkers(value: string): Set<string> {
   const normalized = normalizeText(value);
   const markers = new Set<string>();
   if (/\bfindings\b/.test(normalized)) markers.add("findings");
-  if (/\bworkshops?\b/.test(normalized)) markers.add("workshop");
+  if (/\bworkshops?\b/.test(normalized) || workshopTokenRe.test(value)) {
+    markers.add("workshop");
+  }
   if (/\bcompanion\b/.test(normalized)) markers.add("companion");
   if (/\bextended abstracts?\b/.test(normalized)) markers.add("extended");
   if (/\badjunct\b/.test(normalized)) markers.add("extended");
+  if (/\b(?:system demonstrations?|demonstrations? track|demo(?: track| papers?| session)?)\b/.test(normalized)) {
+    markers.add("demo");
+  }
+  if (/\bindustr(?:y|ial) track\b/.test(normalized)) markers.add("industry");
+  if (/\bshort (?:papers?|track)\b/.test(normalized)) markers.add("short");
   return markers;
 }
 
@@ -164,39 +292,27 @@ function extractExplicitAbbrs(value: string): string[] {
   return [...candidates].filter(Boolean);
 }
 
-function indexedVenueMentionsStrictMarker(
-  indexed: IndexedVenue,
-  marker: string,
-): boolean {
-  const values = [indexed.venue.fullName, ...(indexed.venue.aliases || [])];
-  return values.some((value) => getStrictNonMainMarkers(value).has(marker));
-}
-
 function indexedVenueAllowsStrictMarkers(
-  candidate: string,
+  candidateMarkers: Set<string>,
   indexed: IndexedVenue,
 ): boolean {
-  const markers = getStrictNonMainMarkers(candidate);
-  if (markers.size === 0) return true;
-
-  for (const marker of markers) {
-    if (!indexedVenueMentionsStrictMarker(indexed, marker)) {
-      return false;
-    }
+  if (candidateMarkers.size === 0) return true;
+  for (const marker of candidateMarkers) {
+    if (!indexed.strictMarkers.has(marker)) return false;
   }
   return true;
 }
 
 function candidateExplicitlyRejectsVenue(
   candidate: string,
+  normalized: string,
+  abbrCompact: string,
   indexed: IndexedVenue,
-  kindHint?: CCFKind,
 ): boolean {
-  const normalized = normalizeText(candidate);
-  const abbr = normalizeAbbr(candidate).replace(/\s+/g, "");
   const venueAbbr = indexed.venue.abbr;
 
-  if (venueAbbr === "AI" && kindHint && kindHint !== "journal") {
+  // ICTIR 的正式名称中含有 ACM SIGIR，部分抓取结果缺失末尾的 (ICTIR)。
+  if (venueAbbr === "SIGIR" && /\binnovative concepts and theories in information retrieval\b/.test(normalized)) {
     return true;
   }
 
@@ -249,17 +365,8 @@ function candidateExplicitlyRejectsVenue(
     return true;
   }
 
-  return Boolean(venueAbbr === "ICRA" && abbr === "ICRAI");
-}
-
-function candidateCanMatchIndexed(
-  candidate: string,
-  indexed: IndexedVenue,
-): boolean {
-  return (
-    indexedVenueAllowsStrictMarkers(candidate, indexed) &&
-    !candidateExplicitlyRejectsVenue(candidate, indexed)
-  );
+  if (venueAbbr === "ACL" && /\b(?:north american|nations of the americas) chapter\b/.test(normalized)) return true;
+  return Boolean(venueAbbr === "ICRA" && abbrCompact === "ICRAI");
 }
 
 function explicitAbbrSupportsVenue(
@@ -267,10 +374,13 @@ function explicitAbbrSupportsVenue(
   indexed: IndexedVenue,
 ): boolean {
   if (explicitAbbrs.length === 0) return true;
-  const aliases = new Set(
-    indexed.aliases.map((alias) => alias.replace(/\s+/g, "")),
-  );
-  return explicitAbbrs.some((abbr) => aliases.has(abbr.replace(/\s+/g, "")));
+  return explicitAbbrs.some((abbr) => {
+    const compact = abbr.replace(/\s+/g, "");
+    return (
+      indexed.compactAliases.has(compact) ||
+      indexed.fullNameParentheticals.has(compact)
+    );
+  });
 }
 
 function tokenizeMeaningful(value: string): Set<string> {
@@ -326,14 +436,76 @@ function generateAliases(venue: CCFVenue): string[] {
   return [...aliases].filter(Boolean);
 }
 
+function buildSearchableAliases(aliases: string[]): SearchableAlias[] {
+  const seen = new Set<string>();
+  const result: SearchableAlias[] = [];
+  for (const alias of aliases) {
+    const normalizedText = normalizeText(alias);
+    const normalizedAbbr = normalizeAbbr(alias);
+    const key = `${normalizedText}|${normalizedAbbr}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const isCjk = containsCjk(normalizedText);
+    let regex: RegExp | undefined;
+    if (!isCjk && normalizedText && alias.length >= 4) {
+      const escaped = normalizedText
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\s+/g, "\\s+");
+      regex = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i");
+    }
+    result.push({ normalizedText, normalizedAbbr, isCjk, regex });
+  }
+  return result;
+}
+
 function buildIndex() {
-  const venues = data.venues;
-  const indexed = venues.map((venue) => ({
-    venue,
-    normalizedFullName: normalizeText(venue.fullName),
-    aliases: generateAliases(venue),
-    meaningfulTokens: tokenizeMeaningful(venue.fullName),
-  }));
+  const chineseByFullName = new Map<string, CCFVenue>();
+  for (const venue of chineseJournalData.venues) {
+    chineseByFullName.set(normalizeText(venue.fullName), venue);
+  }
+  const intlByFullName = new Map<string, CCFVenue>();
+  for (const venue of internationalData.venues) {
+    intlByFullName.set(normalizeText(venue.fullName), venue);
+  }
+
+  const indexed: IndexedVenue[] = data.venues.map((venue) => {
+    const normalizedFullName = normalizeText(venue.fullName);
+    const aliases = generateAliases(venue);
+    const fullNameParentheticals = new Set<string>();
+    for (const match of venue.fullName.matchAll(/\(([A-Za-z][A-Za-z0-9+/-]{1,})\)/g)) {
+      fullNameParentheticals.add(normalizeAbbr(match[1]).replace(/\s+/g, ""));
+    }
+    const strictMarkers = new Set<string>();
+    for (const value of [venue.fullName, ...(venue.aliases || [])]) {
+      for (const marker of getStrictNonMainMarkers(value)) {
+        strictMarkers.add(marker);
+      }
+    }
+    const isHighQuality = venue.rank.startsWith("T");
+    let secondaryCatalogLabel: string | undefined;
+    if (!isHighQuality) {
+      const alt = chineseByFullName.get(normalizedFullName);
+      if (alt) secondaryCatalogLabel = `2025 高质量期刊 ${alt.rank}`;
+    } else {
+      const alt = intlByFullName.get(normalizedFullName);
+      if (alt) secondaryCatalogLabel = `2026 国际目录 ${alt.rank}`;
+    }
+
+    return {
+      venue,
+      normalizedFullName,
+      fullNameWordCount: normalizedFullName.split(" ").filter(Boolean).length,
+      fullNameParentheticals,
+      aliases,
+      compactAliases: new Set(aliases.map((alias) => alias.replace(/\s+/g, ""))),
+      searchableAliases: buildSearchableAliases(aliases),
+      meaningfulTokens: tokenizeMeaningful(venue.fullName),
+      strictMarkers,
+      indexedJournalType: normalizedFullName.match(journalTypes)?.[0],
+      secondaryCatalogLabel,
+    };
+  });
 
   const aliasMap = new Map<string, IndexedVenue[]>();
   const fullNameMap = new Map<string, IndexedVenue[]>();
@@ -355,6 +527,20 @@ function buildIndex() {
 
 const index = buildIndex();
 const ambiguousBareAbbrs = new Set(["AI"]);
+const lookupCache = new Map<string, LookupOutcome | null>();
+
+function buildCandidateFeatures(candidate: string): CandidateFeatures {
+  const normalizedCandidate = normalizeText(candidate);
+  const candidateAbbr = normalizeAbbr(candidate);
+  return {
+    candidate,
+    normalizedCandidate,
+    candidateAbbr,
+    tokens: tokenizeMeaningful(candidate),
+    journalType: normalizedCandidate.match(journalTypes)?.[0],
+    strictMarkers: getStrictNonMainMarkers(candidate),
+  };
+}
 
 function stripOrdinalsAndYears(value: string): string {
   return value
@@ -370,12 +556,12 @@ function stripOrdinalsAndYears(value: string): string {
     .trim();
 }
 
-function deriveCanonicalVenueQueries(value: string): string[] {
+function deriveCanonicalVenueQueries(value: string, allowNonMain = false): string[] {
   const queries = new Set<string>();
   const normalized = normalizeText(value);
   const abbr = normalizeAbbr(value);
 
-  if (getStrictNonMainMarkers(value).size > 0) {
+  if (!allowNonMain && getStrictNonMainMarkers(value).size > 0) {
     return [];
   }
 
@@ -464,333 +650,638 @@ function deriveCanonicalVenueQueries(value: string): string[] {
   return [...queries].filter((query) => query !== value);
 }
 
-function containsAlias(normalizedCandidate: string, alias: string): boolean {
-  const normalizedAlias = normalizeText(alias);
-  if (!normalizedAlias) return false;
-  if (containsCjk(normalizedAlias)) {
-    return normalizedCandidate === normalizedAlias;
-  }
-  const escaped = normalizedAlias
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\s+/g, "\\s+");
-  const re = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i");
-  return re.test(normalizedCandidate);
-}
-
 function scoreVenue(
-  candidate: string,
-  normalizedCandidate: string,
+  features: CandidateFeatures,
   indexed: IndexedVenue,
+  explicitAbbrs: string[],
   kindHint?: CCFKind,
 ): number {
-  let score = 0;
-  const kindMatches = Boolean(kindHint && indexed.venue.kind === kindHint);
-  const kindMismatch = Boolean(kindHint && indexed.venue.kind !== kindHint);
-
-  const explicitAbbrs = extractExplicitAbbrs(candidate);
-  const explicitAbbrConflict = !explicitAbbrSupportsVenue(
-    explicitAbbrs,
-    indexed,
-  );
-  const hasExplicitAbbrSupport =
-    explicitAbbrs.length > 0 && !explicitAbbrConflict;
-
-  if (candidateExplicitlyRejectsVenue(candidate, indexed, kindHint)) {
-    return 0;
-  }
-  if (explicitAbbrConflict) {
-    return 0;
-  }
-  if (!indexedVenueAllowsStrictMarkers(candidate, indexed)) {
-    return 0;
-  }
-
-  // 1. 全称精确匹配：1000分
-  if (normalizedCandidate === indexed.normalizedFullName) {
-    return 1000 + (kindMatches ? 20 : 0);
-  }
-
-  const candidateAbbr = normalizeAbbr(candidate);
-  // 2. 别名精确匹配：950 - 980 分
-  for (const alias of indexed.aliases) {
-    const normAlias = normalizeText(alias);
-    if (normalizedCandidate === normAlias) {
-      return 980 + (kindMatches ? 20 : 0);
-    }
-    if (candidateAbbr === normalizeAbbr(alias)) {
-      return 950 + (kindMatches ? 20 : 0);
-    }
-  }
-
-  // 3. 全称安全包含匹配
-  const safeFullNameContainment = indexed.meaningfulTokens.size >= 3;
-  const candidateTokens = tokenizeMeaningful(candidate);
+  const abbrCompact = features.candidateAbbr.replace(/\s+/g, "");
   if (
-    !kindMismatch &&
-    safeFullNameContainment &&
-    normalizedCandidate.includes(indexed.normalizedFullName)
+    !explicitAbbrSupportsVenue(explicitAbbrs, indexed) ||
+    candidateExplicitlyRejectsVenue(
+      features.candidate,
+      features.normalizedCandidate,
+      abbrCompact,
+      indexed,
+    )
   ) {
-    let matchedInCandidate = 0;
-    for (const t of candidateTokens) {
-      if (indexed.meaningfulTokens.has(t)) matchedInCandidate++;
-    }
-    const unconsumed = candidateTokens.size - matchedInCandidate;
-    if (unconsumed <= 2) {
-      score = Math.max(score, 850 - unconsumed * 30 + (kindMatches ? 20 : 0));
-    }
+    return 0;
   }
 
-  // 4. 别名包含匹配
-  for (const alias of indexed.aliases) {
-    const normAlias = normalizeText(alias);
-    if (!kindMismatch && normAlias.length >= 4 && containsAlias(normalizedCandidate, normAlias)) {
-      const aliasTokens = tokenizeMeaningful(alias);
-      if (aliasTokens.size >= 1) {
-        let matched = 0;
-        for (const t of candidateTokens) {
-          if (aliasTokens.has(t)) matched++;
+  let score = 0;
+  const kindMismatch = Boolean(kindHint && indexed.venue.kind !== kindHint);
+  const safeFullNameContainment = indexed.meaningfulTokens.size >= 3;
+  const requiredTokenOverlap =
+    indexed.meaningfulTokens.size === 2 && indexed.fullNameWordCount >= 4
+      ? indexed.meaningfulTokens.size
+      : 3;
+  const broadMatchAllowed =
+    !kindMismatch &&
+    indexedVenueAllowsStrictMarkers(features.strictMarkers, indexed);
+
+  if (kindHint && indexed.venue.kind === kindHint) {
+    score += 120;
+  }
+
+  if (!kindMismatch && features.normalizedCandidate === indexed.normalizedFullName) {
+    score += 1000;
+  } else if (
+    broadMatchAllowed &&
+    safeFullNameContainment &&
+    features.normalizedCandidate.includes(indexed.normalizedFullName)
+  ) {
+    score += 820;
+  }
+
+  for (const alias of indexed.searchableAliases) {
+    if (!kindMismatch && features.candidateAbbr === alias.normalizedAbbr) {
+      score += 950;
+    } else if (broadMatchAllowed && alias.normalizedText) {
+      if (alias.isCjk) {
+        if (features.normalizedCandidate === alias.normalizedText) {
+          score += 650;
         }
-        const unconsumed = candidateTokens.size - matched;
-        if (unconsumed <= 2) {
-          score = Math.max(
-            score,
-            750 - unconsumed * 30 + (kindMatches ? 60 : 0) + (hasExplicitAbbrSupport ? 100 : 0),
-          );
-        }
+      } else if (
+        alias.regex &&
+        features.normalizedCandidate.includes(alias.normalizedText) &&
+        alias.regex.test(features.normalizedCandidate)
+      ) {
+        score += 650;
       }
     }
   }
 
-  // 5. 模糊关键词重叠打分：类型冲突时严禁跨类型模糊匹配
-  if (kindMismatch) {
-    return score;
-  }
-
   let overlap = 0;
-  for (const token of candidateTokens) {
+  for (const token of features.tokens) {
     if (indexed.meaningfulTokens.has(token)) {
       overlap += 1;
     }
   }
-
-  const venueTokenCount = indexed.meaningfulTokens.size;
-  const candidateTokenCount = candidateTokens.size;
-  const unconsumedTokens = candidateTokenCount - overlap;
-
-  const precision = candidateTokenCount > 0 ? overlap / candidateTokenCount : 0;
-  const recall = venueTokenCount > 0 ? overlap / venueTokenCount : 0;
-
-  // 核心防御：短刊名（<= 2 词，如 TOIS: information, systems）若无显式缩写支持，严禁低精度或高未消耗词的模糊匹配
-  if (
-    venueTokenCount <= 2 &&
-    !hasExplicitAbbrSupport &&
-    (precision < 0.65 || unconsumedTokens > 1)
-  ) {
-    return score;
-  }
-
-  const requiredOverlap = venueTokenCount <= 2 ? 2 : 3;
-  if (overlap >= requiredOverlap && precision >= 0.55 && recall >= 0.6) {
-    const f1 = (2 * precision * recall) / (precision + recall);
-    const base = venueTokenCount <= 2 && indexed.normalizedFullName.split(" ").length >= 4 ? 540 : 500;
-    const tokenScore = Math.round(
-      base + f1 * 250 - unconsumedTokens * 60 + (kindMatches ? 60 : 0) + (hasExplicitAbbrSupport ? 100 : 0),
-    );
-    if (tokenScore > score) {
-      score = tokenScore;
-    }
+  const conflictingJournalType =
+    indexed.venue.kind === "journal" &&
+    features.journalType &&
+    features.journalType !== indexed.indexedJournalType &&
+    (indexed.indexedJournalType || features.journalType !== "journal");
+  if (broadMatchAllowed && !conflictingJournalType && overlap >= requiredTokenOverlap) {
+    const precision = overlap / Math.max(features.tokens.size, 1);
+    const recall = overlap / Math.max(indexed.meaningfulTokens.size, 1);
+    const f1 = (2 * precision * recall) / Math.max(precision + recall, 0.01);
+    const base =
+      indexed.meaningfulTokens.size === 2 && indexed.fullNameWordCount >= 4
+        ? 550
+        : 500;
+    score += Math.round(base + f1 * 200);
   }
 
   return score;
 }
 
+type PickResult =
+  | { kind: "one"; entry: IndexedVenue }
+  | { kind: "ambiguous"; entries: IndexedVenue[] }
+  | undefined;
+
+function dedupeEquivalentEntries(entries: IndexedVenue[]): IndexedVenue[] {
+  const seen = new Set<string>();
+  const unique: IndexedVenue[] = [];
+  for (const entry of entries) {
+    const key = `${entry.venue.kind}|${entry.venue.rank}|${entry.normalizedFullName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(entry);
+  }
+  return unique;
+}
+
 function pickBest(
   entries: IndexedVenue[],
-  candidate: string,
+  features: CandidateFeatures,
+  explicitAbbrs: string[],
   kindHint?: CCFKind,
-): IndexedVenue | undefined {
-  let candidatePool = entries;
-  if (kindHint) {
-    const matchingKind = entries.filter(
-      (entry) => entry.venue.kind === kindHint,
-    );
-    if (matchingKind.length > 0) {
-      candidatePool = matchingKind;
-    } else {
-      // 歧义裸缩写（如 "AI"）严禁跨类型容错
-      if (ambiguousBareAbbrs.has(candidate.trim().toUpperCase())) {
-        return undefined;
-      }
-      candidatePool = entries;
-    }
-  }
-
-  const allowedEntries = candidatePool.filter((entry) =>
-    candidateCanMatchIndexed(candidate, entry),
+  allowBypassExplicitAbbr = false,
+  fullContext?: string,
+): PickResult {
+  if (!entries.length) return undefined;
+  const abbrCompact = features.candidateAbbr.replace(/\s+/g, "");
+  // 抓取器经常把会议录标成期刊。优先同类候选，缺少同类时才接受明确的会议别名。
+  const sameKind = kindHint ? entries.filter(entry => entry.venue.kind === kindHint) : entries;
+  const compatibleEntries = kindHint === "journal" && !sameKind.length ? entries : sameKind;
+  const allowedEntries = dedupeEquivalentEntries(
+    compatibleEntries.filter(
+      (entry) =>
+        indexedVenueAllowsStrictMarkers(features.strictMarkers, entry) &&
+        !candidateExplicitlyRejectsVenue(
+          features.candidate,
+          features.normalizedCandidate,
+          abbrCompact,
+          entry,
+        ) &&
+        (allowBypassExplicitAbbr || explicitAbbrSupportsVenue(explicitAbbrs, entry)),
+    ),
   );
   if (allowedEntries.length === 0) return undefined;
-  if (allowedEntries.length === 1) return allowedEntries[0];
+  if (allowedEntries.length === 1) return { kind: "one", entry: allowedEntries[0] };
 
-  const normalizedCandidate = normalizeText(candidate);
   const scored = allowedEntries
     .map((entry) => ({
       entry,
-      score: scoreVenue(candidate, normalizedCandidate, entry, kindHint),
+      score: scoreVenue(features, entry, allowBypassExplicitAbbr ? [] : explicitAbbrs, kindHint),
     }))
     .sort((a, b) => b.score - a.score);
 
-  const best = scored[0];
-  if (!best || best.score <= 0) return undefined;
+  // When two entries share the exact same normalized full name across the two CCF catalogs
+  // (international A/B/C vs high-quality journal T1/T2/T3), keep the international entry as
+  // primary and expose the high-quality tier via `secondaryCatalog`.
+  const exactFullSameName = allowedEntries.filter(
+    (entry) => entry.normalizedFullName === features.normalizedCandidate,
+  );
+  if (exactFullSameName.length === 2) {
+    const intl = exactFullSameName.find((e) => !e.venue.rank.startsWith("T"));
+    const hq = exactFullSameName.find((e) => e.venue.rank.startsWith("T"));
+    if (intl && hq) return { kind: "one", entry: intl };
+  }
 
-  return best.entry;
+  const topScore = scored[0].score;
+  let tied = scored.filter((item) => item.score === topScore).map((item) => item.entry);
+  if (tied.length === 1) return { kind: "one", entry: tied[0] };
+
+  // Prefer conference over journal only when kindHint is unspecified and there is a cross-kind tie
+  // (e.g. findVenue("WWW") -> WWW conference A rather than World Wide Web journal B).
+  if (!kindHint) {
+    const confEntries = tied.filter((entry) => entry.venue.kind === "conference");
+    const journalEntries = tied.filter((entry) => entry.venue.kind === "journal");
+    if (confEntries.length === 1 && journalEntries.length > 0) {
+      return { kind: "one", entry: confEntries[0] };
+    }
+    if (confEntries.length > 1 && journalEntries.length > 0) {
+      tied = confEntries;
+    }
+  }
+
+  // If fullContext is provided, use it to break same-kind ties.
+  if (fullContext) {
+    const ctxFeatures = buildCandidateFeatures(fullContext);
+    const ctxScored = tied
+      .map((entry) => ({
+        entry,
+        score: scoreVenue(ctxFeatures, entry, [], kindHint),
+      }))
+      .sort((a, b) => b.score - a.score);
+    if (ctxScored.length >= 2 && ctxScored[0].score > ctxScored[1].score) {
+      return { kind: "one", entry: ctxScored[0].entry };
+    }
+  }
+
+  return { kind: "ambiguous", entries: tied };
+}
+
+function toLookupOutcome(
+  picked: PickResult,
+  venueText: string,
+  confidence: number,
+  matchMethod: string,
+  tier: number,
+): LookupOutcome | undefined {
+  if (!picked) return undefined;
+  if (picked.kind === "ambiguous") {
+    return {
+      kind: "ambiguous",
+      candidates: picked.entries.map((item) => item.venue),
+      venueText,
+    };
+  }
+  return {
+    kind: "match",
+    result: toMatchResult(picked.entry, venueText, confidence, matchMethod),
+    tier,
+  };
+}
+
+function lookupVenueUncached(
+  value: string,
+  kindHint?: CCFKind,
+  fullContext?: string,
+): LookupOutcome | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+
+  const explicitAbbrs = extractExplicitAbbrs(trimmed);
+
+  // Step 1: Try exact unstripped full-name lookup FIRST so venues like
+  // "Proceedings of the IEEE" or "IEEE Transactions on Very Large Scale Integration (VLSI) Systems"
+  // are never damaged by boilerplate/parenthetical stripping.
+  const rawFeatures = buildCandidateFeatures(trimmed);
+  const rawFullEntries = index.fullNameMap.get(rawFeatures.normalizedCandidate);
+  if (rawFullEntries?.length) {
+    const outcome = toLookupOutcome(
+      pickBest(rawFullEntries, rawFeatures, explicitAbbrs, kindHint, true, fullContext),
+      trimmed,
+      1,
+      "精确全称匹配",
+      100,
+    );
+    if (outcome) return outcome;
+  }
+
+  const yearStripped = stripYearOnly(trimmed);
+  if (yearStripped && yearStripped !== trimmed) {
+    const yearFeatures = buildCandidateFeatures(yearStripped);
+    const yearFullEntries = index.fullNameMap.get(yearFeatures.normalizedCandidate);
+    if (yearFullEntries?.length) {
+      const outcome = toLookupOutcome(
+        pickBest(yearFullEntries, yearFeatures, explicitAbbrs, kindHint, true, fullContext),
+        trimmed,
+        0.99,
+        "精确全称匹配",
+        99,
+      );
+      if (outcome) return outcome;
+    }
+  }
+
+  const stripped = stripBoilerplate(trimmed);
+  if (!stripped) return undefined;
+
+  // 部分别名（如 Proceedings of Machine Learning Research）依赖完整前缀。
+  const queries = [...new Set([
+    stripped, ...deriveCanonicalVenueQueries(trimmed),
+    ...(trimmed === stripped ? [] : deriveCanonicalVenueQueries(stripped)),
+  ])];
+  for (let queryIndex = 0; queryIndex < queries.length; queryIndex++) {
+    const query = queries[queryIndex];
+    const outcome = lookupVenueFromQuery(
+      query,
+      explicitAbbrs,
+      kindHint,
+      stripped,
+      queryIndex > 0,
+      fullContext,
+    );
+    if (outcome) return outcome;
+  }
+
+  return undefined;
+}
+
+function lookupVenueFromQuery(
+  query: string,
+  explicitAbbrs: string[],
+  kindHint: CCFKind | undefined,
+  venueText: string,
+  isCanonical: boolean,
+  fullContext?: string,
+): LookupOutcome | undefined {
+  const stripped = stripBoilerplate(query);
+  if (!stripped) return undefined;
+
+  const features = buildCandidateFeatures(stripped);
+  const normalized = features.normalizedCandidate;
+  const abbr = features.candidateAbbr;
+
+  const exactFull = toLookupOutcome(
+    pickBest(index.fullNameMap.get(normalized) || [], features, explicitAbbrs, kindHint, false, fullContext),
+    venueText,
+    0.98,
+    "精确全称匹配",
+    isCanonical ? 93 : 98,
+  );
+  if (exactFull) return exactFull;
+
+  if (abbr) {
+    const exactAlias = toLookupOutcome(
+      pickBest(index.aliasMap.get(abbr) || [], features, explicitAbbrs, kindHint, false, fullContext),
+      venueText,
+      1,
+      "精确简称/别名匹配",
+      isCanonical ? 92 : 97,
+    );
+    if (exactAlias) return exactAlias;
+
+    const compactAlias = toLookupOutcome(
+      pickBest(
+        index.aliasMap.get(abbr.replace(/\s+/g, "")) || [],
+        features,
+        explicitAbbrs,
+        kindHint,
+        false,
+        fullContext,
+      ),
+      venueText,
+      0.98,
+      "紧凑简称/别名匹配",
+      isCanonical ? 90 : 95,
+    );
+    if (compactAlias) return compactAlias;
+  }
+
+  const exactTextAlias = toLookupOutcome(
+    pickBest(index.aliasMap.get(normalized) || [], features, explicitAbbrs, kindHint, false, fullContext),
+    venueText,
+    0.98,
+    "精确文本别名匹配",
+    isCanonical ? 89 : 94,
+  );
+  if (exactTextAlias) return exactTextAlias;
+
+  const leadingToken = stripped.match(/^([A-Za-z][A-Za-z0-9+/-]{1,})\b/);
+  if (leadingToken) {
+    const token = normalizeAbbr(leadingToken[1]);
+    const leadingAlias = toLookupOutcome(
+      pickBest((index.aliasMap.get(token) || []).filter(e => e.venue.kind === "conference"), features, explicitAbbrs, kindHint, false, fullContext),
+      venueText,
+      0.92,
+      "开头简称匹配",
+      75,
+    );
+    if (leadingAlias) return leadingAlias;
+  }
+
+  let bestScore = 0;
+  let bestEntries: IndexedVenue[] = [];
+  for (const entry of index.indexed) {
+    const score = scoreVenue(features, entry, explicitAbbrs, kindHint);
+    if (score > bestScore) {
+      bestScore = score;
+      bestEntries = [entry];
+    } else if (score === bestScore && score >= 780) {
+      bestEntries.push(entry);
+    }
+  }
+
+  if (bestScore >= 780 && bestEntries.length > 0) {
+    const uniqueBest = dedupeEquivalentEntries(bestEntries);
+    if (uniqueBest.length === 1) {
+      return {
+        kind: "match",
+        result: toMatchResult(
+          uniqueBest[0],
+          venueText,
+          Math.min(bestScore / 1000, 0.9),
+          "受限模糊匹配",
+        ),
+        tier: 50,
+      };
+    }
+    return {
+      kind: "ambiguous",
+      candidates: uniqueBest.map((item) => item.venue),
+      venueText,
+    };
+  }
+
+  return undefined;
+}
+
+function cloneOutcome(outcome: LookupOutcome | undefined): LookupOutcome | undefined {
+  if (!outcome) return undefined;
+  if (outcome.kind === "ambiguous") {
+    return { ...outcome, candidates: [...outcome.candidates] };
+  }
+  return {
+    ...outcome,
+    result: {
+      ...outcome.result,
+      evidence: outcome.result.evidence ? [...outcome.result.evidence] : undefined,
+    },
+  };
+}
+
+function lookupVenueCached(
+  value: string,
+  kindHint?: CCFKind,
+  fullContext?: string,
+): LookupOutcome | undefined {
+  if (fullContext) {
+    return lookupVenueUncached(value, kindHint, fullContext);
+  }
+  const cacheKey = `${kindHint || ""}\0${value}`;
+  if (lookupCache.has(cacheKey)) {
+    return cloneOutcome(lookupCache.get(cacheKey) || undefined);
+  }
+  const outcome = lookupVenueUncached(value, kindHint);
+  if (lookupCache.size >= MAX_LOOKUP_CACHE_SIZE) {
+    const oldestKey = lookupCache.keys().next().value;
+    if (oldestKey !== undefined) lookupCache.delete(oldestKey);
+  }
+  lookupCache.set(cacheKey, outcome || null);
+  return cloneOutcome(outcome);
 }
 
 export function findVenue(
   value: string,
   kindHint?: CCFKind,
 ): MatchResult | undefined {
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-
-  // 少数期刊的正式全称本身以 "Proceedings of ..." 开头（如 "Proceedings of the IEEE"），
-  // 在 stripBoilerplate 剥离会议论文集样板前缀前先做一次窄范围的期刊精确全称检查。
-  const rawNormalized = normalizeText(trimmed);
-  if (/^proceedings of\b/.test(rawNormalized)) {
-    const rawJournalFull = pickBest(
-      (index.fullNameMap.get(rawNormalized) || []).filter(
-        (entry) => entry.venue.kind === "journal",
-      ),
-      trimmed,
-      kindHint,
-    );
-    if (rawJournalFull) {
-      return toMatchResult(rawJournalFull, trimmed, 0.96, "精确全称匹配");
-    }
-  }
-
-  const stripped = stripBoilerplate(value);
-  if (!stripped) return undefined;
-
-  const queries = [
-    stripped,
-    ...deriveCanonicalVenueQueries(value),
-    ...deriveCanonicalVenueQueries(stripped),
-  ];
-  const uniqueQueries = [...new Set(queries)];
-  for (const query of uniqueQueries) {
-    const match = findVenueFromQuery(query, kindHint, stripped);
-    if (match) return match;
-  }
-
-  return undefined;
+  const outcome = lookupVenueCached(value, kindHint);
+  return outcome?.kind === "match" ? outcome.result : undefined;
 }
 
-function findVenueFromQuery(
-  query: string,
-  kindHint: CCFKind | undefined,
-  venueText: string,
+function findStrictOfficialVenue(
+  value: string,
+  trackType: NonMainTrackType,
+  kindHint?: CCFKind,
 ): MatchResult | undefined {
-  const stripped = stripBoilerplate(query);
-  if (!stripped) return undefined;
-
-  const normalized = normalizeText(stripped);
-  const abbr = normalizeAbbr(stripped);
-
-  const exactAlias = abbr
-    ? pickBest(index.aliasMap.get(abbr) || [], stripped, kindHint)
-    : undefined;
-  if (exactAlias) {
-    return toMatchResult(exactAlias, venueText, 1, "精确简称/别名匹配");
+  const outcome = lookupVenueCached(value, kindHint);
+  if (outcome?.kind !== "match") return undefined;
+  const fullName = outcome.result.fullName || "";
+  const entry = index.fullNameMap.get(normalizeText(fullName))?.[0];
+  if (entry && entry.strictMarkers.has(trackType)) {
+    return outcome.result;
   }
-
-  const compactAlias = abbr
-    ? pickBest(
-        index.aliasMap.get(abbr.replace(/\s+/g, "")) || [],
-        stripped,
-        kindHint,
-      )
-    : undefined;
-  if (compactAlias) {
-    return toMatchResult(compactAlias, venueText, 0.98, "紧凑简称/别名匹配");
-  }
-
-  const exactTextAlias = pickBest(
-    index.aliasMap.get(normalized) || [],
-    stripped,
-    kindHint,
-  );
-  if (exactTextAlias) {
-    return toMatchResult(exactTextAlias, venueText, 0.98, "精确文本别名匹配");
-  }
-
-  const exactFull = pickBest(
-    index.fullNameMap.get(normalized) || [],
-    stripped,
-    kindHint,
-  );
-  if (exactFull) {
-    return toMatchResult(exactFull, venueText, 0.96, "精确全称匹配");
-  }
-
-  const leadingToken = stripped.match(/^([A-Za-z][A-Za-z0-9+/-]{1,})\b/);
-  if (leadingToken) {
-    const token = normalizeAbbr(leadingToken[1]);
-    // 期刊名开头的简称可能只是另一期刊名称的一部分（如 AI Open）；
-    // 期刊只允许通过精确别名、全称或后续受限模糊规则识别。
-    const leadingAlias = pickBest(
-      (index.aliasMap.get(token) || []).filter(
-        (entry) => entry.venue.kind !== "journal",
-      ),
-      stripped,
-      kindHint,
-    );
-    if (leadingAlias) {
-      return toMatchResult(leadingAlias, venueText, 0.92, "开头简称匹配");
-    }
-  }
-
-  let best: { entry: IndexedVenue; score: number } | undefined;
-  for (const entry of index.indexed) {
-    const score = scoreVenue(stripped, normalized, entry, kindHint);
-    if (!best || score > best.score) {
-      best = { entry, score };
-    }
-  }
-
-  if (best && best.score >= 780) {
-    return toMatchResult(
-      best.entry,
-      venueText,
-      Math.min(best.score / 1000, 0.9),
-      "受限模糊匹配",
-    );
-  }
-
   return undefined;
 }
 
-function matchCandidate(candidate: VenueCandidate): MatchResult | undefined {
-  const match = findVenue(candidate.value, candidate.kindHint);
-  if (!match) return matchKnownNonCcfConference(candidate);
+function lookupExactConference(raw: string): CCFVenue | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const abbr = normalizeAbbr(trimmed);
+  const compact = abbr.replace(/\s+/g, "");
+  const normalized = normalizeText(trimmed);
 
-  // Extra 裸行只接受精确类命中，避免把 "ICLR submission" 当作 venue 标注。
-  if (
-    candidate.field.startsWith("extra:bare") &&
-    (match.confidence ?? 0) < 0.96
-  ) {
-    return undefined;
+  // Known workshop-suffix shortcuts (e.g. CVPRW -> CVPR)
+  const mappedParent = workshopParentMap[compact];
+  if (mappedParent) {
+    const mapped = lookupExactConference(mappedParent);
+    if (mapped) return mapped;
   }
-  if (!candidateSupportsAmbiguousBareAbbr(candidate, match)) return undefined;
-  if (
-    candidate.context &&
-    isAbbreviationCandidate(candidate.value) &&
-    !contextSupportsMatch(match, candidate.context)
-  ) {
+
+  const features = buildCandidateFeatures(trimmed);
+  const tryEntries = (entries?: IndexedVenue[], bypassAbbr = false): CCFVenue | undefined => {
+    if (!entries?.length) return undefined;
+    const picked = pickBest(entries, features, extractExplicitAbbrs(trimmed), "conference", bypassAbbr);
+    if (picked?.kind === "one" && ["A", "B", "C"].includes(picked.entry.venue.rank)) {
+      return picked.entry.venue;
+    }
     return undefined;
-  }
-  return match;
+  };
+
+  return (
+    tryEntries(index.fullNameMap.get(normalized), true) ||
+    tryEntries(index.aliasMap.get(abbr)) ||
+    tryEntries(index.aliasMap.get(compact)) ||
+    tryEntries(index.aliasMap.get(normalized))
+  );
 }
 
+function extractParentConferenceQueries(value: string): string[] {
+  const queries: string[] = [];
+  const trimmed = value.trim();
+  if (!trimmed) return queries;
+
+  // 1. Findings of (the )?Association for Computational Linguistics: ACL 2024
+  const findingsAcl = trimmed.match(
+    /findings of (?:the )?association for computational linguistics\s*[:\-–—]\s*([A-Za-z][A-Za-z0-9+/-]*)/i,
+  );
+  if (findingsAcl?.[1]) queries.push(findingsAcl[1]);
+  else if (/^findings of acl\b/i.test(trimmed)) queries.push("ACL");
+
+  // 1b. Short anchored form: "Findings ACL 2024" / "Findings EMNLP" (whitelisted ACL family only)
+  const findingsShort = trimmed.match(
+    /^findings\s+(acl|emnlp|naacl|eacl|coling)(?:\s+20\d{2})?$/i,
+  );
+  if (findingsShort?.[1]) queries.push(findingsShort[1].toUpperCase());
+
+  // 2. Findings of <CONF>
+  const findingsGeneric = trimmed.match(/^findings of (?:the )?(.+)$/i);
+  if (findingsGeneric?.[1]) {
+    queries.push(findingsGeneric[1].replace(/\b20\d{2}\b/g, "").trim());
+  }
+
+  // 3. Explicit workshop acronym tokens including hyphen/underscore forms (CVPRW, CVPR-W, content_CVPRW_2020, ICCVW)
+  const wsMatchRe = new RegExp(
+    `(?:^|[^A-Za-z0-9])(${nonMainConfPattern})(?:[-_]?\\d{4})?[-_]?w\\d*(?=$|[^A-Za-z0-9])`,
+    "gi",
+  );
+  for (const match of trimmed.matchAll(wsMatchRe)) {
+    const key = `${match[1].toUpperCase()}W`;
+    if (workshopParentMap[key]) queries.push(workshopParentMap[key]);
+  }
+  const wsYearRe = new RegExp(
+    `(?:^|[^A-Za-z0-9])(${nonMainConfPattern})w[-_]?\\d{4}(?=$|[^A-Za-z0-9])`,
+    "gi",
+  );
+  for (const match of trimmed.matchAll(wsYearRe)) {
+    const key = `${match[1].toUpperCase()}W`;
+    if (workshopParentMap[key]) queries.push(workshopParentMap[key]);
+  }
+
+  // 4. Parenthetical abbreviations inside non-main strings (e.g. ... (CVPR) Workshops)
+  for (const abbr of extractExplicitAbbrs(trimmed)) {
+    queries.push(abbr);
+    const compact = abbr.replace(/\s+/g, "");
+    if (workshopParentMap[compact]) queries.push(workshopParentMap[compact]);
+  }
+
+  // 5. "at <CONF>" or "@ <CONF>"
+  const atMatch = trimmed.match(/\b(?:at|co-?located with|held with|@)\s+(?:the\s+)?([^,;]+?)(?:\s+20\d{2})?(?:[.,;]|$)/i);
+  if (atMatch?.[1]) queries.push(atMatch[1].trim());
+
+  // 6. Strip non-main track phrases and try exact/canonical conference matching only.
+  const cleaned = trimmed
+    .replace(/^proceedings of (?:the )?/i, "")
+    .replace(/^proc\.? of (?:the )?/i, "")
+    .replace(/^(?:companion|adjunct)(?: proceedings)? of (?:the )?/i, "")
+    .replace(/^(?:the )?extended abstracts? of (?:the )?/i, "")
+    .replace(/^findings of (?:the )?/i, "")
+    .replace(/^\d{4}\s+/, "")
+    .replace(/\b(?:workshops?|companion|adjunct|extended abstracts?|system demonstrations?|demonstrations? track|demo(?: track| papers?| session)?|industr(?:y|ial) track|short (?:papers?|track))\b/gi, " ")
+    .replace(/\s*\(.*?\)\s*/g, " ")
+    .replace(/\b20\d{2}\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (cleaned) {
+    queries.push(cleaned);
+    for (const canonical of deriveCanonicalVenueQueries(cleaned, true)) {
+      queries.push(canonical);
+    }
+    const leading = cleaned.match(/^([A-Za-z][A-Za-z0-9+/-]{1,})\b/);
+    if (leading?.[1]) queries.push(leading[1]);
+  }
+
+  return [...new Set(queries.filter(Boolean))];
+}
+
+function resolveParentConference(candidates: VenueCandidate[]): {
+  parent?: CCFVenue;
+  conflictParents?: CCFVenue[];
+} {
+  const ordered = [...candidates].sort(
+    (a, b) => getFieldPriority(b.field) - getFieldPriority(a.field),
+  );
+  const found = new Map<string, CCFVenue>();
+  const record = (venue?: CCFVenue) => {
+    if (!venue) return;
+    const key = normalizeText(venue.fullName);
+    if (!found.has(key)) found.set(key, venue);
+  };
+
+  for (const candidate of ordered) {
+    if (candidate.field === "title") continue;
+    // Skip derived ":abbr" sub-candidates whose parent field already carries the real venue string
+    // (avoid double-counting or extracting an unrelated token from a non-main context).
+    if (candidate.field.endsWith(":abbr")) continue;
+
+    if (!detectTrackType(candidate.value)) {
+      const exact = lookupExactConference(candidate.value);
+      if (exact) {
+        record(exact);
+        continue;
+      }
+    }
+
+    for (const query of extractParentConferenceQueries(candidate.value)) {
+      const exact = lookupExactConference(query);
+      if (exact) {
+        record(exact);
+        break;
+      }
+    }
+  }
+
+  const uniqueParents = [...found.values()];
+  if (uniqueParents.length === 1) return { parent: uniqueParents[0] };
+  if (uniqueParents.length > 1) return { conflictParents: uniqueParents };
+  return {};
+}
+
+function pickItemTrackType(candidates: VenueCandidate[]): NonMainTrackType | undefined {
+  const detected = new Set<NonMainTrackType>();
+  for (const candidate of candidates) {
+    if (candidate.field === "title") continue;
+    const marker = detectTrackType(candidate.value) || (candidate.context ? detectTrackType(candidate.context) : undefined);
+    if (marker) detected.add(marker);
+  }
+  return trackPriority.find((track) => detected.has(track));
+}
+
+function collectEvidence(candidates: VenueCandidate[]): string[] {
+  const items: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate.field === "title") continue;
+    const value = candidate.value.trim();
+    if (!value) continue;
+    const entry =
+      candidate.field === "identifier:acl-anthology"
+        ? `${value} (ACL Anthology DOI)`
+        : value;
+    if (!items.includes(entry)) {
+      items.push(entry);
+    }
+    if (items.length >= 4) break;
+  }
+  return items;
+}
+
+/** 裸行只允许精确匹配，显式缩写须与原始字段的上下文相符。 */
+function acceptsCandidate(candidate: VenueCandidate, match: MatchResult): boolean {
+  if (candidate.field.startsWith("extra:bare") && (match.confidence ?? 0) < 0.96) return false;
+  if (!candidateSupportsAmbiguousBareAbbr(candidate, match)) return false;
+  return !candidate.context || !isAbbreviationCandidate(candidate.value) ||
+    contextSupportsMatch(match, candidate.context);
+}
+
+/** 仅从同一刊会的裸行补充年份。 */
 function findBareVenueYear(
   candidates: VenueCandidate[],
   match: MatchResult,
@@ -799,9 +1290,9 @@ function findBareVenueYear(
     if (!candidate.yearHint || !candidate.field.startsWith("extra:bare")) {
       continue;
     }
-    const annotation = matchCandidate(candidate);
+    const annotation = findVenue(candidate.value, candidate.kindHint) ?? matchKnownNonCcfConference(candidate);
     if (
-      annotation &&
+      annotation && acceptsCandidate(candidate, annotation) &&
       annotation.abbr === match.abbr &&
       annotation.fullName === match.fullName
     ) {
@@ -811,39 +1302,190 @@ function findBareVenueYear(
   return undefined;
 }
 
+/** 在主会、非主会和目录外会议间统一处理年份与预印本日期。 */
 export function matchCandidates(
   candidates: VenueCandidate[],
   isPreprint: boolean,
+  resolution?: Pick<VenueResolution, "itemType" | "preprintPlatform">,
 ): MatchResult {
-  let knownNonCcf: MatchResult | undefined;
-  for (const candidate of candidates) {
-    const match = matchCandidate(candidate);
-    if (!match) continue;
-    const result = {
-      ...match,
-      year: candidate.yearHint ?? match.year ?? findBareVenueYear(candidates, match),
-      // preprint 条目的 Date 是提交日，与录取届次无关，标记供显示层抑制 date 兜底。
-      preprintSignal: isPreprint || undefined,
-      matchedField: candidate.field,
-      matchedValue: candidate.value,
-      matchMethod: describeCandidateMatch(candidate, match.matchMethod),
+  const result = classifyVenue(candidates, isPreprint, resolution);
+  if (result.status === "unknown" || result.status === "preprint") return result;
+  const matched = candidates.find(c => c.field === result.matchedField && c.value === result.matchedValue);
+  return {
+    ...result,
+    year: matched?.yearHint ?? result.year ?? findBareVenueYear(candidates, result),
+    preprintSignal: isPreprint || Boolean(resolution?.preprintPlatform) || undefined,
+  };
+}
+
+/** 综合不同字段的证据，优先排除非主会及有歧义的匹配。 */
+function classifyVenue(
+  candidates: VenueCandidate[],
+  isPreprint: boolean,
+  resolution?: Pick<VenueResolution, "itemType" | "preprintPlatform">,
+): MatchResult {
+  const venueCandidates = candidates.filter(
+    (candidate) => !getPreprintPlatform(candidate.context || candidate.value),
+  );
+  const formalVenue = venueCandidates.find(isFormalVenueCandidate);
+  const nonTitleCandidates = venueCandidates.filter((c) =>
+    c.field !== "title" && !c.field.startsWith("extra:bare")
+  );
+
+  // Cross-field non-main detection: inspect all non-title candidates first so
+  // conferenceName="ACL" or "CVPR" can never override proceedingsTitle="Findings ..." or "CVPR Workshops".
+  const itemTrackType = pickItemTrackType(nonTitleCandidates);
+  if (itemTrackType) {
+    // Rule A: Independent CCF-listed Workshop (e.g. HotSec) always keeps its official rank.
+    for (const candidate of nonTitleCandidates) {
+      const independent = findStrictOfficialVenue(
+        candidate.value,
+        itemTrackType,
+        candidate.kindHint,
+      );
+      if (independent) {
+        return {
+          ...independent,
+          matchedField: candidate.field,
+          matchedValue: candidate.value,
+          matchMethod: describeCandidateMatch(candidate, independent.matchMethod),
+          evidence: collectEvidence(nonTitleCandidates),
+        };
+      }
+    }
+
+    // Rule B: Block official A/B/C rank inheritance and record structured parent conference info.
+    const { parent, conflictParents } = resolveParentConference(nonTitleCandidates);
+    const primaryNonMain =
+      nonTitleCandidates.find((c) => detectTrackType(c.value) === itemTrackType) ||
+      nonTitleCandidates.find((c) => c.field === "proceedingsTitle") ||
+      formalVenue ||
+      nonTitleCandidates[0];
+    const venueText = primaryNonMain?.value || trackLabels[itemTrackType];
+    const label = trackLabels[itemTrackType];
+    if (conflictParents?.length) {
+      const names = conflictParents.map((p) => p.abbr || p.fullName).join(" vs ");
+      return {
+        status: "none",
+        source: "auto",
+        venueText,
+        trackType: itemTrackType,
+        conflictReason: "parent-conflict",
+        candidateNames: conflictParents.map((p) => `${p.abbr || p.fullName} (CCF ${p.rank})`),
+        matchedField: primaryNonMain?.field,
+        matchedValue: primaryNonMain?.value,
+        confidence: 0.4,
+        matchMethod: `非主会论文（${label}），主会线索存在冲突（${names}），已回退为仅标记类型`,
+        evidence: collectEvidence(nonTitleCandidates),
+      };
+    }
+    return {
+      status: "none",
+      source: "auto",
+      venueText,
+      trackType: itemTrackType,
+      parentRank: parent?.rank,
+      parentAbbr: parent ? parent.abbr || parent.fullName : undefined,
+      parentFullName: parent?.fullName,
+      parentCategory: parent?.category,
+      matchedField: primaryNonMain?.field,
+      matchedValue: primaryNonMain?.value,
+      confidence: parent ? 0.9 : 0.6,
+      matchMethod: parent
+        ? `非主会论文（${label}），关联主会 ${parent.abbr || parent.fullName}（CCF ${parent.rank}），不计入 CCF 正式目录`
+        : `非主会论文（${label}），不计入 CCF 正式目录`,
+      evidence: collectEvidence(nonTitleCandidates),
     };
-    if (result.status === "matched") return result;
-    knownNonCcf ??= result;
   }
 
-  if (knownNonCcf) return knownNonCcf;
-  if (isPreprint) {
+  // Evaluate eligible candidates and pick the strongest unambiguous match
+  // (e.g. full conference name beats an ambiguous leading "FSE 2024").
+  let bestMatch:
+    | { candidate: VenueCandidate; result: MatchResult; score: number }
+    | undefined;
+  let firstAmbiguous:
+    | { candidate: VenueCandidate; candidates: CCFVenue[]; venueText: string }
+    | undefined;
+
+  for (const candidate of venueCandidates) {
+    if (
+      candidate.field === "title" &&
+      (isPreprint || formalVenue || resolution?.itemType === "journalArticle")
+    ) {
+      continue;
+    }
+    const outcome = lookupVenueCached(candidate.value, candidate.kindHint);
+    if (!outcome) continue;
+
+    if (outcome.kind === "ambiguous") {
+      firstAmbiguous ??= {
+        candidate,
+        candidates: outcome.candidates,
+        venueText: outcome.venueText,
+      };
+      continue;
+    }
+
+    const match = outcome.result;
+    if (!acceptsCandidate(candidate, match)) continue;
+
+    const totalScore = candidate.field.startsWith("extra:bare")
+      ? 1 : outcome.tier * 100 + getFieldPriority(candidate.field);
+    if (!bestMatch || totalScore > bestMatch.score) {
+      bestMatch = { candidate, result: match, score: totalScore };
+    }
+  }
+
+  if (bestMatch) {
+    const { candidate, result } = bestMatch;
+    return {
+      ...result,
+      matchedField: candidate.field,
+      matchedValue: candidate.value,
+      matchMethod: describeCandidateMatch(candidate, result.matchMethod),
+      evidence: [candidate.value, ...(result.evidence || [])].slice(0, 4),
+    };
+  }
+
+  if (firstAmbiguous) {
+    const names = firstAmbiguous.candidates
+      .slice(0, 3)
+      .map((c) => `${c.fullName} (${c.rank})`)
+      .join(" / ");
+    return {
+      status: "none",
+      source: "auto",
+      venueText: firstAmbiguous.venueText,
+      conflictReason: "ambiguous",
+      candidateNames: firstAmbiguous.candidates.slice(0, 4).map((c) => `${c.fullName} (CCF ${c.rank})`),
+      confidence: 0.4,
+      matchedField: firstAmbiguous.candidate.field,
+      matchedValue: firstAmbiguous.candidate.value,
+      matchMethod: `简称存在多个 CCF 候选，需更多线索或手动确认：${names}`,
+      evidence: firstAmbiguous.candidates.slice(0, 4).map((c) => `${c.fullName} (CCF ${c.rank})`),
+    };
+  }
+
+  for (const candidate of venueCandidates) {
+    const known = matchKnownNonCcfConference(candidate);
+    if (known) return {
+      ...known, matchedField: candidate.field, matchedValue: candidate.value,
+      matchMethod: describeCandidateMatch(candidate, known.matchMethod),
+    };
+  }
+
+  if (isPreprint && (!formalVenue || resolution?.itemType === "preprint")) {
     return {
       status: "preprint",
       source: "auto",
-      venueText: "arXiv",
+      venueText: resolution ? resolution.preprintPlatform : "arXiv",
       confidence: 1,
       matchMethod: "预印本信号",
     };
   }
 
-  const firstVenue = candidates.find((candidate) => candidate.value.trim());
+  const firstVenue =
+    formalVenue || venueCandidates.find((candidate) => candidate.value.trim());
   if (firstVenue) {
     return {
       status: "none",
@@ -853,15 +1495,14 @@ export function matchCandidates(
       matchedField: firstVenue.field,
       matchedValue: firstVenue.value,
       matchMethod: "有明确 venue，但未命中 CCF 目录",
-      preprintSignal: isPreprint || undefined,
     };
   }
 
   return {
-      status: "unknown",
-      source: "auto",
-      confidence: 0,
-      matchMethod: "没有足够 venue 线索",
+    status: "unknown",
+    source: "auto",
+    confidence: 0,
+    matchMethod: "没有足够 venue 线索",
   };
 }
 
@@ -891,9 +1532,12 @@ function toMatchResult(
     status: "matched",
     source: "auto",
     rank: indexed.venue.rank,
+    officialRank: indexed.venue.rank,
+    trackType: "main",
     abbr: indexed.venue.abbr,
     fullName: indexed.venue.fullName,
     category: indexed.venue.category,
+    secondaryCatalog: indexed.secondaryCatalogLabel,
     venueText,
     confidence,
     matchMethod,

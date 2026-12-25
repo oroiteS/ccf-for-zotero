@@ -3,6 +3,8 @@ import { getCatalogVersion, getMatcherVersion } from "./matcher";
 import { ITEM_STATE_VERSION, ItemRankState, MatchResult } from "./types";
 import { getItemInputFingerprint } from "./venueResolver";
 import { readJSONPreference, writeJSONPreference } from "./preferenceStore";
+import { clearAutomaticStates, countCachedStates } from "./cacheStatistics";
+import { notifyCacheChanged } from "./cacheEvents";
 
 const STORE_KEY = `${config.prefsPrefix}.itemState`;
 const STORE_VERSION = 1;
@@ -17,9 +19,7 @@ const invalidatedItemIDs = new Set<string>();
 const itemInvalidationEpochs = new Map<string, number>();
 let nextInvalidationEpoch = 0;
 
-function emptyStore(): StateStore {
-  return { version: STORE_VERSION, items: {} };
-}
+const verifiedItemKeys = new Set<string>();
 
 function readStoreFromPrefs(): StateStore {
   const parsed = readJSONPreference<Partial<StateStore>>(STORE_KEY, {});
@@ -39,6 +39,7 @@ function loadStore(): StateStore {
 function saveStore(store: StateStore) {
   writeJSONPreference(STORE_KEY, store);
   storeCache = store;
+  notifyCacheChanged();
 }
 
 export function getItemKey(item: Zotero.Item): string {
@@ -49,6 +50,7 @@ export function clearStorageMemoryCache() {
   storeCache = undefined;
   invalidatedItemIDs.clear();
   itemInvalidationEpochs.clear();
+  verifiedItemKeys.clear();
 }
 
 export function getItemInvalidationEpoch(id: string | number): number {
@@ -75,6 +77,10 @@ export function invalidateItemStates(ids: Array<string | number>) {
   }
 }
 
+export function getCachedRankState(item: Zotero.Item): ItemRankState | undefined {
+  return loadStore().items[getItemKey(item)];
+}
+
 export function getStoredState(
   item: Zotero.Item,
   options: GetStoredStateOptions = {},
@@ -84,26 +90,23 @@ export function getStoredState(
   if (state.source === "manual") return state;
   if (invalidatedItemIDs.has(String(item.id))) return undefined;
 
-  const validateInputFingerprint = options.validateInputFingerprint !== false;
+  const key = getItemKey(item);
+  const validateInputFingerprint = options.validateInputFingerprint !== false || !verifiedItemKeys.has(key);
   const fingerprintMatches =
     !validateInputFingerprint ||
     !state.inputFingerprint ||
     state.inputFingerprint === getItemInputFingerprint(item);
 
   if (!fingerprintMatches) {
+    verifiedItemKeys.delete(key);
     return undefined;
   }
+  verifiedItemKeys.add(key);
 
   if (
     state.catalogVersion === getCatalogVersion() &&
     state.matcherVersion === getMatcherVersion()
   ) {
-    return state;
-  }
-
-  // 平滑兼容：若目录版本相同且输入指纹未变（仅 matcherVersion 升级），先保留现有缓存状态，
-  // 避免在列渲染等只读快速路径下将用户原有的评级瞬间全部抹为 Unknown
-  if (state.catalogVersion === getCatalogVersion() && state.status) {
     return state;
   }
 
@@ -139,14 +142,15 @@ export function saveMatchResult(
   ]);
 }
 
-export function saveMatchResults(entries: SaveMatchResultEntry[]) {
+export function saveMatchResults(entries: SaveMatchResultEntry[], preserveManual = true) {
   if (entries.length === 0) return;
 
   const store = loadStore();
   const updatedAt = new Date().toISOString();
   const catalogVersion = getCatalogVersion();
   const matcherVersion = getMatcherVersion();
-  let committed = 0;
+  const committed: Zotero.Item[] = [];
+  const items = { ...store.items };
 
   for (const {
     item,
@@ -158,7 +162,7 @@ export function saveMatchResults(entries: SaveMatchResultEntry[]) {
     const currentFingerprint = getItemInputFingerprint(item);
 
     if (result.source !== "manual") {
-      if (store.items[itemKey]?.source === "manual") {
+      if (preserveManual && store.items[itemKey]?.source === "manual") {
         continue;
       }
       if (
@@ -175,35 +179,28 @@ export function saveMatchResults(entries: SaveMatchResultEntry[]) {
       }
     }
 
-    invalidatedItemIDs.delete(String(item.id));
-    store.items[itemKey] = {
+    const { year, ...fields } = result;
+    items[itemKey] = {
+      ...fields,
       itemKey,
-      status: result.status,
-      source: result.source,
-      rank: result.rank,
-      abbr: result.abbr,
-      fullName: result.fullName,
-      category: result.category,
-      venueText: result.venueText,
-      confidence: result.confidence,
       inputFingerprint: currentFingerprint,
-      matchedField: result.matchedField,
-      matchedValue: result.matchedValue,
-      matchMethod: result.matchMethod,
       // 年份通道字段必须落盘：丢了它们，列显示会退化为 date 兜底年份，
       // 而诊断（实时计算）却是正确结果——两者不一致的根源就在这里。
-      matchYear: result.year,
-      preprintSignal: result.preprintSignal,
+      matchYear: year,
       stateVersion: ITEM_STATE_VERSION,
       catalogVersion,
       matcherVersion,
       updatedAt,
     };
-    committed += 1;
+    committed.push(item);
   }
 
-  if (committed > 0) {
-    saveStore(store);
+  if (committed.length) {
+    saveStore({ ...store, items });
+    for (const item of committed) {
+      invalidatedItemIDs.delete(String(item.id));
+      verifiedItemKeys.add(getItemKey(item));
+    }
   }
 }
 
@@ -225,21 +222,24 @@ export function ignoreItem(item: Zotero.Item) {
 }
 
 export function ignoreItems(items: Zotero.Item[]) {
+  if (items.length === 0) return;
   const store = loadStore();
+  const nextItems = { ...store.items };
   const updatedAt = new Date().toISOString();
   for (const item of items) {
     const itemKey = getItemKey(item);
-    if (item.id !== undefined && item.id !== null) {
-      invalidatedItemIDs.delete(String(item.id));
-    }
-    store.items[itemKey] = {
+    nextItems[itemKey] = {
       itemKey,
       status: "ignored",
       source: "manual",
       updatedAt,
     };
   }
-  saveStore(store);
+  saveStore({ ...store, items: nextItems });
+  for (const item of items) {
+    invalidatedItemIDs.delete(String(item.id));
+    verifiedItemKeys.delete(getItemKey(item));
+  }
 }
 
 export function clearItemState(item: Zotero.Item) {
@@ -247,15 +247,31 @@ export function clearItemState(item: Zotero.Item) {
 }
 
 export function clearItemStates(items: Zotero.Item[]) {
+  if (items.length === 0) return;
   const store = loadStore();
+  const nextItems = { ...store.items };
+  let changed = false;
   for (const item of items) {
-    delete store.items[getItemKey(item)];
-    if (item.id !== undefined && item.id !== null) {
-      const key = String(item.id);
-      invalidatedItemIDs.delete(key);
-      nextInvalidationEpoch += 1;
-      itemInvalidationEpochs.set(key, nextInvalidationEpoch);
+    const itemKey = getItemKey(item);
+    if (itemKey in nextItems) {
+      delete nextItems[itemKey];
+      changed = true;
     }
   }
-  saveStore(store);
+  if (changed) saveStore({ ...store, items: nextItems });
+  for (const item of items) {
+    invalidatedItemIDs.delete(String(item.id));
+    verifiedItemKeys.delete(getItemKey(item));
+    itemInvalidationEpochs.set(String(item.id), ++nextInvalidationEpoch);
+  }
+}
+
+export function getCCFCacheStatistics() {
+  return countCachedStates(loadStore().items);
+}
+
+export function clearAutoItemStates(): number {
+  const cleared = clearAutomaticStates(loadStore(), saveStore);
+  if (cleared > 0) verifiedItemKeys.clear();
+  return cleared;
 }

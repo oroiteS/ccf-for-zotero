@@ -1,8 +1,10 @@
-import { matchCandidates } from "./matcher";
+import { formatColumnDataForState, getItemPublicationYear, unpackColumnData } from "./column";
+import { getCatalogVersion } from "./matcher";
+import { getColumnDisplayState } from "./rankService";
+import { getCachedRankState } from "./storage";
 import { formatNonCcfVenueText } from "./nonCcfAliases";
-import { getItemPublicationYear } from "./column";
 import { getCCFDisplayStyle } from "./displayPreferences";
-import { MatchResult, VenueCandidate } from "./types";
+import { ItemRankState, MatchResult, VenueCandidate } from "./types";
 import { resolveItemMatch, resolveVenueCandidates } from "./venueResolver";
 
 const inspectedFields = [
@@ -15,6 +17,9 @@ const inspectedFields = [
   "date",
   "DOI",
   "url",
+  "archiveID",
+  "repository",
+  "libraryCatalog",
   "extra",
 ];
 
@@ -24,9 +29,11 @@ export interface ItemDiagnostics {
   candidates: VenueCandidate[];
   isPreprint: boolean;
   result: MatchResult;
+  cachedState?: ItemRankState;
+  columnState?: ItemRankState;
   year?: string;
   /** 年份依据来源：venue 标注（可靠）或条目 Date 字段（兜底）。 */
-  yearSource?: "venue" | "date";
+  yearSource?: "venue" | "date" | "proceedings-doi";
 }
 
 function getField(item: Zotero.Item, field: string): string {
@@ -68,7 +75,34 @@ function formatResult(result: MatchResult, year?: string): string {
       )}`,
       `全称：${result.fullName || "n/a"}`,
       `分类：${result.category || "n/a"}`,
+      ...(result.secondaryCatalog ? [`另见目录：${result.secondaryCatalog}`] : []),
       `来源文本：${result.venueText || "n/a"}`,
+      ...formatEvidence(result),
+      `置信度：${formatConfidence(result)}`,
+    ].join("\n");
+  }
+
+  if (result.status === "none" && result.trackType && result.trackType !== "main") {
+    const display = unpackColumnData(
+      formatColumnDataForState({
+        ...result,
+        itemKey: "diagnostics",
+        updatedAt: new Date().toISOString(),
+      }, { year, style: getCCFDisplayStyle() }),
+    ).display;
+    const venueText = result.venueText || "n/a";
+    return [
+      `结果：${display}`,
+      ...(result.conflictReason === "parent-conflict" && result.candidateNames?.length
+        ? [`冲突提示：主会线索不一致（${result.candidateNames.join(" vs ")}），已回退为仅标记类型`]
+        : [
+            ...(result.parentAbbr ? [`关联主会：${result.parentAbbr}${result.parentFullName && result.parentFullName !== result.parentAbbr ? `（${result.parentFullName}）` : ""}`] : []),
+            ...(result.parentRank ? [`主会等级：CCF ${result.parentRank}`] : []),
+          ]),
+      `论文类型：${result.trackType}`,
+      "目录状态：不计入 CCF 正式目录",
+      `来源文本：${venueText}`,
+      ...(result.evidence?.length ? [`识别依据：${result.evidence.join("；")}`] : []),
       ...formatEvidence(result),
       `置信度：${formatConfidence(result)}`,
     ].join("\n");
@@ -89,8 +123,8 @@ function formatResult(result: MatchResult, year?: string): string {
 
   if (result.status === "preprint") {
     return [
-      `结果：${appendYearSuffix(compact ? "arXiv" : "Preprint | arXiv", year)}`,
-      `来源文本：${result.venueText || "arXiv"}`,
+      `结果：${appendYearSuffix(result.venueText ? (compact ? result.venueText : `Preprint | ${result.venueText}`) : "Preprint", year)}`,
+      ...(result.venueText ? [`来源文本：${result.venueText}`] : []),
       ...formatEvidence(result),
       `置信度：${formatConfidence(result)}`,
     ].join("\n");
@@ -116,7 +150,7 @@ function explainResult(diagnostics: ItemDiagnostics): string {
   }
 
   if (diagnostics.result.status === "preprint") {
-    return "原因：检测到 arXiv/preprint 信号，且没有更强的正式 venue 候选。";
+    return "原因：条目类型或平台信息表明这是预印本，尚未匹配到正式刊会。";
   }
 
   if (diagnostics.result.rank?.startsWith("T")) {
@@ -143,9 +177,11 @@ export function getItemDiagnostics(item: Zotero.Item): ItemDiagnostics {
     candidates: resolution.candidates,
     isPreprint: resolution.isPreprint,
     result,
+    cachedState: typeof Zotero !== "undefined" && Zotero.Prefs ? getCachedRankState(item) : undefined,
+    columnState: typeof Zotero !== "undefined" && Zotero.Prefs ? getColumnDisplayState(item) : undefined,
     year,
     yearSource: result.year
-      ? "venue"
+      ? result.yearSource ?? "venue"
       : dateUsable && dateYear
         ? "date"
         : undefined,
@@ -183,12 +219,25 @@ export function formatItemDiagnostics(item: Zotero.Item): string {
     lines.push("- 无候选 venue");
   }
 
-  lines.push("", "最终判定：", formatResult(diagnostics.result, diagnostics.year));
+  const { cachedState, columnState, result } = diagnostics;
+  const options = { style: getCCFDisplayStyle(), year: getItemPublicationYear(item) };
+  const display = (state: ItemRankState) =>
+    unpackColumnData(formatColumnDataForState(state, options)).display;
+  const formatState = (state: ItemRankState) =>
+    `${display(state) || "空白"}（${state.status}，来源 ${state.source}，目录版本 ${state.catalogVersion || "未知"}）`;
+  if (columnState) {
+    lines.push("", `当前缓存状态：${cachedState ? formatState(cachedState) : "无缓存"}`,
+      `当前列显示：${formatState(columnState)}`);
+    const freshState = { ...result, matchYear: result.year, itemKey: columnState.itemKey, updatedAt: columnState.updatedAt };
+    if (columnState.status !== result.status || display(columnState) !== display(freshState)) {
+      lines.push("提示：当前列显示与即时重算结果不一致。");
+    }
+  }
+  lines.push("", `即时重算（来源 ${result.source}，目录版本 ${getCatalogVersion()}）`, "最终判定：", formatResult(result, diagnostics.year));
   if (diagnostics.year) {
-    const source =
-      diagnostics.yearSource === "venue"
-        ? "venue 标注年份"
-        : "条目 Date 字段";
+    const source = diagnostics.yearSource === "proceedings-doi"
+      ? "会议论文集 DOI 对应届次"
+      : diagnostics.yearSource === "venue" ? "venue 标注年份" : "条目 Date 字段";
     lines.push(`显示年份：${diagnostics.year}（来源：${source}）`);
   } else if (diagnostics.result.preprintSignal) {
     lines.push(

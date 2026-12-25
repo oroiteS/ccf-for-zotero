@@ -4,8 +4,23 @@
   onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window })"
 >
   <html:p class="ccf-intro">
-    使用插件内置的离线数据识别 CCF 分级和 CAS 中科院分区。结果保存在插件私有缓存中，不修改 Zotero 条目字段。
+    使用插件内置的离线数据识别 CCF 分级和 CAS 中科院分区。自动识别结果保存在插件私有缓存中。手动设置 CCF 会议或期刊时，插件会将其写入条目的 Extra 字段。
   </html:p>
+  <html:p class="ccf-tip">
+    提示：如果文献列表尚未显示 CCF / CAS 列，请在列表表头右键勾选「CCF」和「CAS」。
+  </html:p>
+
+  <html:fieldset class="ccf-section">
+    <html:legend>自动识别</html:legend>
+    <html:label class="ccf-check-row" for="ccf-pref-auto-classify">
+      <html:input id="ccf-pref-auto-classify" class="ccf-check" type="checkbox" checked="checked" />
+      <html:span>新增或修改文献时自动识别 CCF 分级与 CAS 分区</html:span>
+    </html:label>
+    <html:label class="ccf-check-row" for="ccf-pref-startup-warmup">
+      <html:input id="ccf-pref-startup-warmup" class="ccf-check" type="checkbox" checked="checked" />
+      <html:span>启动 Zotero 时后台准备当前视图未缓存的条目（最多 80 条）</html:span>
+    </html:label>
+  </html:fieldset>
 
   <html:fieldset class="ccf-section">
     <html:legend>显示设置</html:legend>
@@ -41,60 +56,135 @@
   </html:fieldset>
 
   <html:fieldset class="ccf-section">
-    <html:legend>处理范围</html:legend>
+    <html:legend>非主会论文显示策略</html:legend>
+    <html:div class="ccf-radio-group" role="radiogroup" aria-label="非主会论文显示策略">
+      <html:label class="ccf-check-row" for="ccf-pref-non-main-mode-strict">
+        <html:input id="ccf-pref-non-main-mode-strict" class="ccf-radio" type="radio" name="ccf-non-main-mode" value="strict" />
+        <html:span>严格遵循 CCF 目录（显示 None · Findings / None · Workshop）</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-non-main-mode-enhanced">
+        <html:input id="ccf-pref-non-main-mode-enhanced" class="ccf-radio" type="radio" name="ccf-non-main-mode" value="enhanced" checked="checked" />
+        <html:span>按类型显示灰色标签（推荐，如 Findings|EMNLP、Workshop|CVPR）</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-non-main-mode-custom">
+        <html:input id="ccf-pref-non-main-mode-custom" class="ccf-radio" type="radio" name="ccf-non-main-mode" value="custom" />
+        <html:span>自定义参考等级（仅在悬停提示中显示，如 B*）</html:span>
+      </html:label>
+    </html:div>
+
+    <html:div id="ccf-pref-custom-panel" class="ccf-custom-panel" hidden="hidden">
+      <html:label class="ccf-field" for="ccf-pref-custom-findings">
+        <html:span>Findings</html:span>
+        <html:select id="ccf-pref-custom-findings" class="ccf-select">
+          <html:option value="downgrade-1" selected="selected">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only">仅标记类型（Findings）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Findings）</html:option>
+        </html:select>
+      </html:label>
+      <html:label class="ccf-field" for="ccf-pref-custom-workshop">
+        <html:span>Workshop</html:span>
+        <html:select id="ccf-pref-custom-workshop" class="ccf-select">
+          <html:option value="downgrade-1" selected="selected">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only">仅标记类型（Workshop）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Workshop）</html:option>
+        </html:select>
+      </html:label>
+      <html:label class="ccf-field" for="ccf-pref-custom-short">
+        <html:span>Short Paper</html:span>
+        <html:select id="ccf-pref-custom-short" class="ccf-select">
+          <html:option value="downgrade-1" selected="selected">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only">仅标记类型（Short）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Short）</html:option>
+        </html:select>
+      </html:label>
+      <html:label class="ccf-field" for="ccf-pref-custom-demo">
+        <html:span>Demo Paper</html:span>
+        <html:select id="ccf-pref-custom-demo" class="ccf-select">
+          <html:option value="downgrade-1">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only" selected="selected">仅标记类型（Demo）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Demo）</html:option>
+        </html:select>
+      </html:label>
+    </html:div>
+
+    <html:div class="ccf-suboptions">
+      <html:label class="ccf-check-row" for="ccf-pref-distinguish-non-main">
+        <html:input id="ccf-pref-distinguish-non-main" class="ccf-check" type="checkbox" checked="checked" />
+        <html:span>在列表中区分非主会论文</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-show-parent-tooltip">
+        <html:input id="ccf-pref-show-parent-tooltip" class="ccf-check" type="checkbox" checked="checked" />
+        <html:span>在悬停提示中显示关联主会及其等级</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-include-non-main-sort">
+        <html:input id="ccf-pref-include-non-main-sort" class="ccf-check" type="checkbox" checked="checked" />
+        <html:span>将非主会论文单独排序（默认排在正式等级后，自定义时可按参考等级排序）</html:span>
+      </html:label>
+    </html:div>
+  </html:fieldset>
+
+  <html:fieldset class="ccf-section">
+    <html:legend>批量识别与初始化</html:legend>
     <html:label class="ccf-field" for="ccf-init-scope">
-      <html:span class="ccf-field-label">选择需要处理的文献范围</html:span>
+      <html:span>处理范围</html:span>
       <html:select id="ccf-init-scope" class="ccf-select">
         <html:option value="current-collection" selected="selected">主窗口当前集合</html:option>
         <html:option value="user-library">我的文库全部文献</html:option>
-        <html:option id="ccf-init-selected-items-option" value="selected-items" disabled="disabled">主窗口当前选中的文献（0）</html:option>
+        <html:option id="ccf-init-selected-items-option" value="selected-items">主窗口当前选中的文献（0）</html:option>
       </html:select>
     </html:label>
-  </html:fieldset>
-
-  <html:fieldset class="ccf-section">
-    <html:legend>识别项目</html:legend>
-    <html:label class="ccf-check-row" for="ccf-init-ccf">
-      <html:input id="ccf-init-ccf" class="ccf-check" type="checkbox" checked="checked" />
-      <html:span>CCF 分级</html:span>
-    </html:label>
-    <html:label class="ccf-check-row" for="ccf-init-cas">
-      <html:input id="ccf-init-cas" class="ccf-check" type="checkbox" checked="checked" />
-      <html:span>CAS 中科院分区</html:span>
-    </html:label>
-    <html:p class="ccf-projects-hint">控制初始化项目和菜单显示；不删除已有数据，也不关闭后台识别或文献列表列。</html:p>
-    <html:p id="ccf-projects-validation" class="ccf-display-validation" role="status" aria-live="polite"></html:p>
-  </html:fieldset>
-
-  <html:fieldset class="ccf-section">
-    <html:legend>处理方式</html:legend>
     <html:label class="ccf-field" for="ccf-init-mode">
-      <html:span class="ccf-field-label">选择缓存处理方式</html:span>
+      <html:span>处理方式</html:span>
       <html:select id="ccf-init-mode" class="ccf-select">
         <html:option value="incremental" selected="selected">增量识别：保留已有结果</html:option>
         <html:option value="pending-only">仅刷新待确认结果：Unknown / CCF None / CAS 未收录</html:option>
         <html:option value="force-auto">强制重新识别自动结果：保留手动设置</html:option>
       </html:select>
     </html:label>
+    <html:div class="ccf-field" role="group" aria-labelledby="ccf-init-projects">
+      <html:span id="ccf-init-projects">识别项目</html:span>
+      <html:div class="ccf-inline-controls">
+        <html:label class="ccf-check-row" for="ccf-init-ccf">
+          <html:input id="ccf-init-ccf" class="ccf-check" type="checkbox" checked="checked" />
+          <html:span>CCF 分级</html:span>
+        </html:label>
+        <html:label class="ccf-check-row" for="ccf-init-cas">
+          <html:input id="ccf-init-cas" class="ccf-check" type="checkbox" checked="checked" />
+          <html:span>CAS 中科院分区</html:span>
+        </html:label>
+      </html:div>
+    </html:div>
+    <html:p class="ccf-projects-hint">控制初始化项目和菜单显示；不删除已有数据，也不关闭后台识别或文献列表列。</html:p>
+    <html:p id="ccf-projects-validation" class="ccf-display-validation" role="status" aria-live="polite"></html:p>
+    <html:div class="ccf-actions">
+      <html:button id="ccf-init-start" class="ccf-button ccf-button-primary" type="button">开始初始化</html:button>
+      <html:button id="ccf-init-cancel" class="ccf-button" type="button" disabled="disabled">取消初始化</html:button>
+    </html:div>
+    <html:p id="ccf-init-validation" class="ccf-validation" aria-live="polite"></html:p>
+
+    <html:section id="ccf-init-progress-section" class="ccf-progress-section" aria-labelledby="ccf-init-status">
+      <html:div class="ccf-status-line">
+        <html:strong id="ccf-init-status">尚未运行批量任务</html:strong>
+        <html:span id="ccf-init-overall-value" class="ccf-progress-value">空闲</html:span>
+      </html:div>
+      <html:progress id="ccf-init-overall-progress" class="ccf-progress" max="1" value="0" hidden="hidden"></html:progress>
+      <html:div id="ccf-init-stage-line" class="ccf-stage-line" hidden="hidden">
+        <html:span id="ccf-init-stage">等待开始</html:span>
+        <html:span id="ccf-init-detail" class="ccf-detail"></html:span>
+      </html:div>
+      <html:progress id="ccf-init-stage-progress" class="ccf-progress ccf-progress-secondary" max="1" value="0" hidden="hidden"></html:progress>
+      <html:p id="ccf-init-summary" class="ccf-summary" aria-live="polite"></html:p>
+    </html:section>
   </html:fieldset>
 
-  <html:div class="ccf-actions">
-    <html:button id="ccf-init-start" class="ccf-button ccf-button-primary" type="button">开始初始化</html:button>
-    <html:button id="ccf-init-cancel" class="ccf-button" type="button" disabled="disabled">取消初始化</html:button>
-  </html:div>
-  <html:p id="ccf-init-validation" class="ccf-validation" aria-live="polite"></html:p>
-
-  <html:section class="ccf-progress-section" aria-labelledby="ccf-init-status">
-    <html:div class="ccf-status-line">
-      <html:strong id="ccf-init-status">尚未运行初始化</html:strong>
-      <html:span id="ccf-init-overall-value" class="ccf-progress-value">准备中</html:span>
+  <html:fieldset class="ccf-section">
+    <html:legend>缓存与内置数据</html:legend>
+    <html:p id="ccf-cache-stats" class="ccf-summary"></html:p>
+    <html:p id="ccf-catalog-info" class="ccf-summary"></html:p>
+    <html:div class="ccf-actions">
+      <html:button id="ccf-cache-refresh" class="ccf-button" type="button">刷新统计</html:button>
+      <html:button id="ccf-cache-clear-auto" class="ccf-button" type="button">清理自动缓存（保留手动与忽略）</html:button>
     </html:div>
-    <html:progress id="ccf-init-overall-progress" class="ccf-progress" max="1"></html:progress>
-    <html:div class="ccf-stage-line">
-      <html:span id="ccf-init-stage">等待开始</html:span>
-      <html:span id="ccf-init-detail" class="ccf-detail"></html:span>
-    </html:div>
-    <html:progress id="ccf-init-stage-progress" class="ccf-progress ccf-progress-secondary" max="1"></html:progress>
-    <html:p id="ccf-init-summary" class="ccf-summary" aria-live="polite">CCF：匹配 0；CAS：匹配 0</html:p>
-  </html:section>
+    <html:p id="ccf-cache-action-status" class="ccf-summary" aria-live="polite"></html:p>
+  </html:fieldset>
 </groupbox>

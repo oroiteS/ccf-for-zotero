@@ -1,4 +1,4 @@
-import { getCatalogVersion, getMatcherVersion, matchCandidates } from "./matcher";
+import { getCatalogVersion, getMatcherVersion } from "./matcher";
 import { getItemInputFingerprint, resolveItemMatch } from "./venueResolver";
 import {
   getItemInvalidationEpoch,
@@ -33,6 +33,7 @@ export interface RefreshItemsRankOptions {
   ) => void | Promise<void>;
   shouldCancel?: () => boolean;
   saveBatchSize?: number;
+  preserveManual?: boolean;
 }
 
 export interface RefreshItemsRankResult {
@@ -89,8 +90,7 @@ export function getDisplayState(
 }
 
 /**
- * The Zotero custom-column hot path must never run the matcher or read every
- * venue field. Background refreshes populate this cache separately.
+ * 列渲染仅在会话首次读取自动缓存时校验指纹，匹配和迁移都在后台完成。
  */
 export function getColumnDisplayState(item: Zotero.Item): ItemRankState {
   return getDisplayState(item, {
@@ -129,6 +129,16 @@ function toItemRankState(item: Zotero.Item, result: MatchResult): ItemRankState 
     status: result.status,
     source: result.source,
     rank: result.rank,
+    officialRank: result.officialRank,
+    parentRank: result.parentRank,
+    parentAbbr: result.parentAbbr,
+    parentFullName: result.parentFullName,
+    parentCategory: result.parentCategory,
+    trackType: result.trackType,
+    conflictReason: result.conflictReason,
+    candidateNames: result.candidateNames,
+    evidence: result.evidence,
+    secondaryCatalog: result.secondaryCatalog,
     abbr: result.abbr,
     fullName: result.fullName,
     category: result.category,
@@ -200,11 +210,15 @@ export async function refreshItemsRank(
   let pendingSave: SaveMatchResultEntry[] = [];
   const total = items.length;
   const saveBatchSize = Math.max(options.saveBatchSize || total || 1, 1);
+  const preserveManual = options.preserveManual !== false;
+  let processed = 0;
 
   for (let index = 0; index < items.length; index++) {
     if (options.shouldCancel?.()) break;
 
     const item = items[index];
+    processed = index + 1;
+    if (preserveManual && getStoredState(item, { validateInputFingerprint: false })?.source === "manual") continue;
     const expectedInputFingerprint = getItemInputFingerprint(item);
     const expectedInvalidationEpoch = getItemInvalidationEpoch(item.id);
     const result = resolveItemRank(item);
@@ -217,19 +231,19 @@ export async function refreshItemsRank(
     });
 
     if (pendingSave.length >= saveBatchSize) {
-      saveMatchResults(pendingSave);
+      saveMatchResults(pendingSave, preserveManual);
       pendingSave = [];
     }
 
-    await options.onProgress?.(entries.length, total, item, result);
+    await options.onProgress?.(processed, total, item, result);
   }
 
-  saveMatchResults(pendingSave);
+  saveMatchResults(pendingSave, preserveManual);
 
   return {
     entries,
-    processed: entries.length,
+    processed,
     total,
-    cancelled: entries.length < total || Boolean(options.shouldCancel?.()),
+    cancelled: processed < total || Boolean(options.shouldCancel?.()),
   };
 }

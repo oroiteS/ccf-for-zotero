@@ -10,6 +10,8 @@ import { getStoredState } from "./storage";
 import { MatchResult } from "./types";
 import { refreshItemsRank } from "./rankService";
 import { softRefreshItemsView } from "./viewRefresh";
+import { stopBackgroundWarmup } from "./backgroundWarmup";
+import { tryStartClassification } from "./classificationTask";
 
 export type InitializationScope =
   | "current-collection"
@@ -38,8 +40,8 @@ export interface InitializationState {
 }
 
 export interface InitializationSummary {
-  ccf: { matched: number; none: number; preprint: number; unknown: number };
-  cas: { matched: number; none: number; unknown: number; notApplicable: number };
+  ccf: { matched: number; none: number; nonMain?: number; preprint: number; unknown: number };
+  cas: { matched: number; none: number; ambiguous?: number; unknown: number; notApplicable: number };
 }
 
 export type InitializationOutcome = "deferred" | "completed" | "cancelled";
@@ -59,6 +61,10 @@ export interface InitializationProgress {
   stageDone: number;
   stageTotal: number;
   detail: string;
+  checkedCount?: number;
+  skippedCount?: number;
+  manualSkippedCount?: number;
+  scopeLabel?: string;
   summary: InitializationSummary;
   updatedAt?: string;
 }
@@ -90,6 +96,10 @@ let nextInitializationJobID = 1;
 
 function log(message: string, error?: unknown) {
   if (typeof ztoolkit !== "undefined") ztoolkit.log(message, error);
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function emptyInitializationState(): InitializationState {
@@ -239,15 +249,17 @@ export async function collectInitializationItems(
 
   if (scope === "selected-items") {
     try {
+      if (!pane?.getSelectedItems) throw new Error("无法访问 Zotero 主窗口。");
       await addItemsWithProgress(
         items,
         seen,
-        pane?.getSelectedItems?.() || [],
+        pane.getSelectedItems(),
         win,
         options,
       );
     } catch (error) {
       log("Could not collect selected Zotero items", error);
+      throw new Error("无法读取所选文献：" + describeError(error), { cause: error });
     }
     return items;
   }
@@ -281,6 +293,7 @@ export async function collectInitializationItems(
     await addItemsWithProgress(items, seen, values, win, options);
   } catch (error) {
     log("Could not collect all items from My Library", error);
+    throw new Error("无法读取我的文库：" + describeError(error), { cause: error });
   }
   return items;
 }
@@ -298,17 +311,30 @@ export function getSelectedInitializationItemCount(win?: Window): number {
 }
 
 export function shouldProcessStoredState(
-  state: { source?: string; status?: string } | undefined,
+  state: {
+    source?: string;
+    status?: string;
+    trackType?: string;
+    parentAbbr?: string;
+    conflictReason?: string;
+  } | undefined,
   mode: InitializationMode,
 ): boolean {
   if (mode === "force-auto") return !state || state.source !== "manual";
   if (mode === "pending-only") {
     if (!state || state.source === "manual") return !state;
-    return (
-      state.status === "unknown" ||
-      state.status === "none" ||
-      state.status === "not-listed"
-    );
+    if (state.status === "unknown") return true;
+    if (state.status === "none") {
+      // Already-resolved non-main tracks with an unambiguous parent are not pending.
+      const resolvedNonMain =
+        state.trackType &&
+        state.trackType !== "main" &&
+        state.trackType !== "unknown" &&
+        Boolean(state.parentAbbr) &&
+        !state.conflictReason;
+      return !resolvedNonMain;
+    }
+    return state.status === "not-listed";
   }
   return !state;
 }
@@ -320,16 +346,22 @@ async function filterItemsForInitialization<T>(
   job: InitializationJob,
   onProgress: (done: number, total: number, item: Zotero.Item) => void,
   win?: Window,
-): Promise<{ items: Zotero.Item[]; cancelled: boolean }> {
+): Promise<{ items: Zotero.Item[]; manualSkipped: number; cancelled: boolean }> {
   const result: Zotero.Item[] = [];
+  let manualSkipped = 0;
   for (let index = 0; index < items.length; index++) {
-    if (isJobCancelled(job)) return { items: result, cancelled: true };
+    if (isJobCancelled(job)) return { items: result, manualSkipped, cancelled: true };
     const item = items[index];
-    if (shouldProcessStoredState(getState(item) as any, mode)) result.push(item);
+    const state = getState(item) as { source?: string; status?: string } | undefined;
+    if (shouldProcessStoredState(state, mode)) {
+      result.push(item);
+    } else if (state?.source === "manual") {
+      manualSkipped += 1;
+    }
     onProgress(index + 1, items.length, item);
     if ((index + 1) % YIELD_EVERY === 0) await delay(win, 0);
   }
-  return { items: result, cancelled: false };
+  return { items: result, manualSkipped, cancelled: false };
 }
 
 function itemTitle(item: Zotero.Item): string {
@@ -401,28 +433,36 @@ function finishInitializationProgress(
 
 function countCCFResult(summary: InitializationSummary, result: MatchResult) {
   if (result.status === "matched") summary.ccf.matched += 1;
-  if (result.status === "none") summary.ccf.none += 1;
-  if (result.status === "preprint") summary.ccf.preprint += 1;
-  if (result.status === "unknown") summary.ccf.unknown += 1;
+  else if (result.status === "none" && result.trackType && result.trackType !== "main") {
+    summary.ccf.nonMain = (summary.ccf.nonMain || 0) + 1;
+  } else if (result.status === "none") summary.ccf.none += 1;
+  else if (result.status === "preprint") summary.ccf.preprint += 1;
+  else if (result.status === "unknown") summary.ccf.unknown += 1;
 }
 
 function countCASResult(summary: InitializationSummary, result: CASMatchResult) {
   if (result.status === "matched") summary.cas.matched += 1;
-  if (result.status === "not-listed") summary.cas.none += 1;
-  if (result.status === "unknown") summary.cas.unknown += 1;
-  if (result.status === "not-applicable") summary.cas.notApplicable += 1;
+  else if (result.status === "not-listed" && result.conflictReason === "ambiguous") {
+    summary.cas.ambiguous = (summary.cas.ambiguous || 0) + 1;
+  } else if (result.status === "not-listed") summary.cas.none += 1;
+  else if (result.status === "unknown") summary.cas.unknown += 1;
+  else if (result.status === "not-applicable") summary.cas.notApplicable += 1;
 }
 
 function summaryText(summary: InitializationSummary): string {
+  const nonMainPart = summary.ccf.nonMain ? ` / 非主会 ${summary.ccf.nonMain}` : "";
+  const ambiguousPart = summary.cas.ambiguous ? ` / 待确认 ${summary.cas.ambiguous}` : "";
   return (
     "CCF 匹配 " +
     summary.ccf.matched +
+    nonMainPart +
     " / None " +
     summary.ccf.none +
     " / Unknown " +
     summary.ccf.unknown +
     "；CAS 匹配 " +
     summary.cas.matched +
+    ambiguousPart +
     " / None " +
     summary.cas.none +
     " / Unknown " +
@@ -430,6 +470,19 @@ function summaryText(summary: InitializationSummary): string {
     " / N/A " +
     summary.cas.notApplicable
   );
+}
+
+function resolveScopeLabel(scope: InitializationScope, win?: Window): string {
+  if (scope === "user-library") return "我的文库";
+  if (scope === "selected-items") return "当前选中";
+  try {
+    const collection = getMainPane(win)?.getSelectedCollection?.();
+    const name = typeof collection?.name === "string" ? collection.name.trim() : "";
+    if (name) return `集合「${name}」`;
+  } catch {
+    // Fall back to generic label when pane state is unavailable.
+  }
+  return "当前视图";
 }
 
 function isJobCancelled(job: InitializationJob): boolean {
@@ -513,9 +566,10 @@ function validateInitializationConfig(config: InitializationConfig) {
 }
 
 async function runInitialization(
-  win: Window | undefined,
+  contextWindow: Window | undefined,
   config: InitializationConfig,
   job: InitializationJob,
+  release: () => void,
 ): Promise<InitializationOutcome> {
   const summary = newSummary();
   const selectedProjects = [
@@ -525,10 +579,13 @@ async function runInitialization(
   let items: Zotero.Item[] = [];
   let ccfItems: Zotero.Item[] = [];
   let casItems: Zotero.Item[] = [];
+  let manualSkippedCount = 0;
+  let scopeLabel = resolveScopeLabel(config.scope, contextWindow);
   let overallDone = 0;
   let overallTotal = 0;
 
   const finish = (outcome: InitializationOutcome): InitializationOutcome => {
+    if (job.generation !== initializationGeneration) return outcome;
     softRefreshItemsView([...ccfItems, ...casItems]);
     const state = getInitializationState();
     saveInitializationState({
@@ -540,17 +597,57 @@ async function runInitialization(
       lastProjects: selectedProjects,
       lastOutcome: outcome === "completed" ? "completed" : "cancelled",
     });
+    const checkedCount = items.length;
+    const totalTasks = checkedCount * selectedProjects.length;
+    const skippedCount = Math.max(0, totalTasks - overallTotal);
+    let stage = outcome === "completed" ? "已完成" : "已取消";
+    let detail = "";
+    if (outcome === "completed" && overallTotal === 0) {
+      if (checkedCount === 0) {
+        stage = "无可处理条目";
+        detail = `${scopeLabel} 中没有普通顶层文献。`;
+      } else if (manualSkippedCount > 0 && config.mode === "force-auto") {
+        stage = "全部为手动或忽略";
+        detail = `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，全部为手动设置或忽略（保留 ${manualSkippedCount} 项），无需重算。`;
+      } else if (manualSkippedCount > 0) {
+        stage = "已完成（无需更新）";
+        detail = `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，均已有有效结果（含手动设置或忽略 ${manualSkippedCount} 项），无需更新。`;
+      } else {
+        stage = "已完成（无需更新）";
+        detail =
+          config.mode === "pending-only"
+            ? `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，没有待确认结果需要刷新。`
+            : `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，已有有效结果，无需重复处理。`;
+      }
+    } else if (outcome === "completed") {
+      const preservedNote =
+        manualSkippedCount > 0 ? `，保留手动设置 ${manualSkippedCount} 项` : "";
+      detail = `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，更新 ${overallDone} 项${preservedNote}。 ${summaryText(summary)}`;
+    } else {
+      detail = `初始化已取消（已完成 ${overallDone}/${overallTotal}）。 ${summaryText(summary)}`;
+    }
     finishInitializationProgress(
       outcome === "completed" ? "completed" : "cancelled",
-      (outcome === "completed" ? "初始化完成。" : "初始化已取消。") +
-        " " +
-        summaryText(summary),
+      detail,
       summary,
     );
+    publishInitializationProgress({
+      stage,
+      checkedCount,
+      skippedCount,
+      manualSkippedCount,
+      scopeLabel,
+    });
     return outcome;
   };
 
   try {
+    const win = getMainWindow(contextWindow);
+    scopeLabel = resolveScopeLabel(config.scope, win);
+    const warmup = stopBackgroundWarmup();
+    if (warmup) await warmup;
+    if (isJobCancelled(job)) return finish("cancelled");
+
     publishInitializationProgress({
       status: "running",
       overallDone: 0,
@@ -558,6 +655,10 @@ async function runInitialization(
       stage: "收集条目",
       stageDone: 0,
       stageTotal: 0,
+      checkedCount: 0,
+      skippedCount: 0,
+      manualSkippedCount: 0,
+      scopeLabel,
       detail: "正在收集普通顶层条目...",
       summary,
     });
@@ -576,6 +677,9 @@ async function runInitialization(
     });
 
     if (isJobCancelled(job)) return finish("cancelled");
+    if (config.scope === "selected-items" && items.length === 0) {
+      throw new Error("主窗口未选中普通条目。");
+    }
 
     publishInitializationProgress({
       status: "running",
@@ -605,6 +709,7 @@ async function runInitialization(
         win,
       );
       ccfItems = filtered.items;
+      manualSkippedCount += filtered.manualSkipped;
       if (filtered.cancelled) job.cancelRequested = true;
     }
 
@@ -650,6 +755,7 @@ async function runInitialization(
           win,
         );
         casItems = filtered.items;
+        manualSkippedCount += filtered.manualSkipped;
         if (filtered.cancelled) job.cancelRequested = true;
       }
     }
@@ -676,7 +782,7 @@ async function runInitialization(
         shouldCancel: () => isJobCancelled(job),
         onProgress: async (done, total, item, matchResult) => {
           countCCFResult(summary, matchResult);
-          overallDone += 1;
+          overallDone = done;
           publishInitializationProgress({
             status: isJobCancelled(job) ? "cancelling" : "running",
             overallDone,
@@ -691,16 +797,25 @@ async function runInitialization(
           if (done % YIELD_EVERY === 0) await delay(win, 0);
         },
       });
+      if (job.generation !== initializationGeneration) return "cancelled";
+      overallDone = result.processed;
+      publishInitializationProgress({
+        overallDone,
+        stage: "CCF 识别",
+        stageDone: result.processed,
+        stageTotal: result.total,
+      });
       if (result.cancelled) job.cancelRequested = true;
     }
 
     if (casItems.length > 0 && !isJobCancelled(job)) {
+      const ccfDone = overallDone;
       const result = await refreshCASItems(casItems, {
         saveBatchSize: 500,
         shouldCancel: () => isJobCancelled(job),
         onProgress: async (done, total, item, matchResult) => {
           countCASResult(summary, matchResult);
-          overallDone += 1;
+          overallDone = ccfDone + done;
           publishInitializationProgress({
             status: isJobCancelled(job) ? "cancelling" : "running",
             overallDone,
@@ -715,21 +830,31 @@ async function runInitialization(
           if (done % YIELD_EVERY === 0) await delay(win, 0);
         },
       });
+      if (job.generation !== initializationGeneration) return "cancelled";
+      overallDone = ccfDone + result.processed;
+      publishInitializationProgress({
+        overallDone,
+        stage: "CAS 识别",
+        stageDone: result.processed,
+        stageTotal: result.total,
+      });
       if (result.cancelled) job.cancelRequested = true;
     }
 
     return finish(isJobCancelled(job) ? "cancelled" : "completed");
   } catch (error) {
     job.cancelRequested = true;
+    if (job.generation !== initializationGeneration) return "cancelled";
     log("CCF/CAS initialization failed", error);
     softRefreshItemsView([...ccfItems, ...casItems]);
     finishInitializationProgress(
       "error",
-      "初始化失败，已经完成的批次已保留。",
+      "初始化失败：" + describeError(error),
       summary,
     );
     return "cancelled";
   } finally {
+    release();
     if (activeInitializationJob?.id === job.id) {
       activeInitializationJob = undefined;
     }
@@ -745,6 +870,8 @@ export async function startInitialization(
 ): Promise<InitializationOutcome> {
   validateInitializationConfig(config);
   if (activeInitializationPromise) return activeInitializationPromise;
+  const release = tryStartClassification();
+  if (!release) throw new Error("已有识别任务正在运行，请等待任务完成后重试。");
 
   const job: InitializationJob = {
     id: nextInitializationJobID++,
@@ -764,7 +891,7 @@ export async function startInitialization(
     summary: newSummary(),
   });
 
-  const promise = runInitialization(getMainWindow(win), config, job);
+  const promise = Promise.resolve().then(() => runInitialization(win, config, job, release));
   activeInitializationPromise = promise;
   return promise;
 }

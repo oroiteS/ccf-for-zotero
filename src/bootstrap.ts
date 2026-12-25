@@ -52,11 +52,14 @@ function onMainWindowUnload({ window }: { window: Window }) {
 }
 
 /** 禁用或升级时注销插件和资源映射。 */
-function shutdown(_data: unknown, reason: number) {
+async function shutdown(_data: unknown, reason: number) {
   if (reason === APP_SHUTDOWN) return;
-  getPlugin()?.hooks.onShutdown();
-  chromeHandle?.destruct();
-  chromeHandle = undefined;
+  try {
+    await getPlugin()?.hooks.onShutdown();
+  } finally {
+    chromeHandle?.destruct();
+    chromeHandle = undefined;
+  }
 }
 
 /** 卸载时保留用户的分级设置。 */

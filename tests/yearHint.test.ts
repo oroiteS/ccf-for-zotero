@@ -22,6 +22,35 @@ function makeItem(
 }
 
 describe("venue-annotated year channel", () => {
+  it("matches ECML-PKDD Research Track and uses the conference year of verified Springer volumes", () => {
+    const proceedingsTitle = "Machine Learning and Knowledge Discovery in Databases. Research Track";
+    const DOI = "10.1007/978-3-032-37670-1_10";
+    const item = makeItem({ proceedingsTitle, DOI, date: "2027" });
+    const result = resolveItemMatch(item);
+    assert.equal(result.status, "matched");
+    assert.equal(result.abbr, "ECML-PKDD");
+    assert.equal(result.rank, "B");
+    assert.equal(result.year, "2026");
+    const report = formatItemDiagnostics(item);
+    assert.match(report, /结果：CCF B \| ECML-PKDD 2026/);
+    assert.match(report, /显示年份：2026（来源：会议论文集 DOI 对应届次）/);
+    assert.match(report, /date: 2027/);
+    assert.equal(resolveItemMatch(makeItem({
+      proceedingsTitle: proceedingsTitle.replace(".", ":"), url: "https://doi.org/" + DOI,
+    })).year, "2026");
+    assert.equal(resolveItemMatch(makeItem({
+      proceedingsTitle, DOI, extra: "CCF Venue: ECML-PKDD 2025",
+    })).year, "2025");
+    assert.equal(resolveItemMatch(makeItem({ proceedingsTitle, DOI: DOI + "x" })).year, undefined);
+    assert.equal(resolveItemMatch(makeItem({ proceedingsTitle: "ACL", DOI })).year, undefined);
+    for (const suffix of ["Workshop", "Demo Track"]) {
+      const other = resolveItemMatch(makeItem({ proceedingsTitle: proceedingsTitle + " " + suffix, DOI }));
+      assert.equal(other.status, "none");
+      assert.equal(other.rank, undefined);
+      assert.equal(other.year, undefined);
+    }
+  });
+
   it("extracts the trailing year from an extra venue line and carries it through matching", () => {
     // 真实场景：webpage 剪藏条目 date 是提交日（2025-10-10），真实届次 AAAI-2026；
     // 手动在 Extra 标注 "CCF Venue: AAAI 2026" 是唯一可靠的年份来源。

@@ -46,7 +46,7 @@ describe("CCF column display formatting", () => {
 
     assert.equal(display, "CCF B | Neural Networks");
     assert.ok(title.includes("人工智能"));
-    assert.ok(sortKey.startsWith("020"));
+    assert.ok(sortKey.startsWith("030"));
   });
 
   it("keeps showing the abbreviation when one exists", () => {
@@ -125,7 +125,7 @@ describe("CCF column display formatting", () => {
     assert.equal(display, "CCF B | AAAI 2026");
     assert.ok(title.startsWith("CCF B | AAAI 2026"));
     // 排序键仍基于不带年份的 venue 名，追加年份不改变排序行为。
-    assert.ok(sortKey.startsWith("020"));
+    assert.ok(sortKey.startsWith("030"));
     assert.ok(!sortKey.includes("2026"));
 
     const noAbbr = unpackColumnData(
@@ -135,7 +135,7 @@ describe("CCF column display formatting", () => {
       ),
     );
     assert.equal(noAbbr.display, "CCF B | Neural Networks 2026");
-    assert.ok(noAbbr.sortKey.startsWith("020"));
+    assert.ok(noAbbr.sortKey.startsWith("030"));
   });
 
   it("skips the year suffix when the venue text already ends with the same year", () => {
@@ -167,6 +167,34 @@ describe("CCF column display formatting", () => {
     assert.equal(unpackColumnData(formatColumnDataForState(none, { style: "compact" })).display, "None|Local Venue");
   });
 
+  it("keeps the venue visible in compact labels, including incomplete legacy records", () => {
+    for (const [abbr, expected] of [["EMNLP", "EMNLP"], [" ", "来源待确认"]]) {
+      const data = formatColumnDataForState(buildState({ abbr }), { style: "compact", year: 2026 });
+      assert.equal(unpackColumnData(data).display, `B|${expected} 2026`);
+    }
+  });
+
+  it("shows the paper type in both styles and reserves the parent rank for the tooltip", () => {
+    for (const [trackType, label, parentAbbr, parentRank] of [
+      ["findings", "Findings", "EMNLP", "B"],
+      ["workshop", "Workshop", "CVPR", "A"],
+      ["short", "Short", "ACL", "A"],
+      ["demo", "Demo", "ACL", "A"],
+      ["industry", "Industry", "ACL", "A"],
+      ["extended", "Extended Abstract", "CHI", "A"],
+    ] as const) {
+      const state = buildState({
+        status: "none", rank: undefined, trackType, parentAbbr, parentRank, matchYear: "2026",
+      });
+      for (const style of ["compact", "classic"] as const) {
+        const badge = unpackColumnData(formatColumnDataForState(state, { style }));
+        assert.equal(badge.display, `${label}${style === "compact" ? "|" : " | "}${parentAbbr} 2026`);
+        assert.ok(badge.title.includes(`主会等级：CCF ${parentRank}`));
+        assert.match(badge.title, /不计入 CCF 正式目录/);
+      }
+    }
+  });
+
   it("retains colors for abbreviated ranks, non-CCF venues and arXiv", async () => {
     const previous = (globalThis as any).Zotero;
     let column: any;
@@ -189,10 +217,16 @@ describe("CCF column display formatting", () => {
         ["C|Venue", "#fff2cc"], ["T1|Venue", "#dcfce7"],
         ["T2|Venue", "#e0f2fe"], ["T3|Venue", "#fef3c7"],
         ["None|Venue", "#f1e5f6"], ["arXiv 2027", "#edf0f4"],
-        ["Unknown", "#f4e8e8"],
+        ["Unknown", "#f4e8e8"], ["B|EMNLP 2026", "#e8eefc"],
+        ["None · Findings | ACL 2026", "#edf0f4"], ["Workshop 2026", "#edf0f4"],
+        ["Short|ACL 2026", "#edf0f4"], ["Industry | ACL", "#edf0f4"],
+        ["Demo", "#edf0f4"], ["Extended Abstract|CHI", "#edf0f4"],
+        ["Findings|EMNLP 2026", "#edf0f4"], ["Workshop | CVPR 2026", "#edf0f4"],
       ]) {
         const cell = column.renderCell(0, display, { className: "test" }, false, doc);
         assert.equal(cell.child.style.backgroundColor, color, display);
+        assert.equal(cell.child.textContent, display);
+        assert.equal(cell.child.style.textOverflow, "ellipsis");
       }
     } finally {
       (globalThis as any).Zotero = previous;

@@ -56,8 +56,17 @@ function splitTrailingYear(value: string): { venue: string; year?: string } {
   return { venue: match[1].trim(), year: match[2] };
 }
 
+const NON_MAIN_CONFERENCE_PATTERN =
+  "(?:cvpr|iccv|eccv|wacv|aaai|icml|neurips|nips|acl|emnlp|naacl|eacl|coling)";
+
 function hasWorkshopMarker(value: string): boolean {
-  return /\bworkshops?\b/i.test(value) || /\bCVPR\d{4}W\b/i.test(value);
+  return (
+    /(?:^|[^A-Za-z0-9])(?:workshops?|findings|companion|extended\s+abstracts?|adjunct)(?=$|[^A-Za-z0-9])/i.test(value) ||
+    new RegExp(
+      `(?:^|[^A-Za-z0-9])(?:${NON_MAIN_CONFERENCE_PATTERN}(?:[-_]?\\d{4})?[-_]?w\\d*|${NON_MAIN_CONFERENCE_PATTERN}w[-_]?\\d{4})(?=$|[^A-Za-z0-9])`,
+      "i",
+    ).test(value)
+  );
 }
 
 function extractBracketAbbr(value: string): string[] {
@@ -171,17 +180,51 @@ function extractExtraCommentsVenueHints(extra: string): string[] {
   return hints;
 }
 
-function isPreprint(item: Zotero.Item): boolean {
-  const fields = [
-    "archiveID",
-    "repository",
-    "libraryCatalog",
-    "DOI",
-    "url",
-    "extra",
-  ];
-  return fields.some((field) =>
-    getField(item, field).toLowerCase().includes("arxiv"),
+const preprintPlatforms: Record<string, string> = {
+  arxiv: "arXiv",
+  biorxiv: "bioRxiv",
+  medrxiv: "medRxiv",
+  chemrxiv: "ChemRxiv",
+  ssrn: "SSRN",
+};
+
+const formalVenueFields = new Set([
+  "publicationTitle",
+  "proceedingsTitle",
+  "conferenceName",
+  "journalAbbreviation",
+  "seriesTitle",
+  "extra",
+]);
+
+export function getPreprintPlatform(value: string): string | undefined {
+  const name = value.trim().match(
+    /^(arxiv|biorxiv|medrxiv|chemrxiv|ssrn)(?=$|\s+(?:preprints?|e-prints?|\d)|\s*[:.,(/\[])/i,
+  )?.[1];
+  return name && preprintPlatforms[name.toLowerCase()];
+}
+
+export function isFormalVenueCandidate(candidate: VenueCandidate): boolean {
+  return formalVenueFields.has(candidate.field) && Boolean(candidate.value.trim()) &&
+    !getPreprintPlatform(candidate.value);
+}
+
+function getPreprintSignal(value: string): string | undefined {
+  const platform = value.match(/\b(arxiv|biorxiv|medrxiv|chemrxiv|ssrn)\b/i)?.[1];
+  if (platform) return preprintPlatforms[platform.toLowerCase()];
+  if (/\b10\.48550\//i.test(value)) return "arXiv";
+  if (/\b10\.26434\//i.test(value)) return "ChemRxiv";
+  if (/\b10\.2139\//i.test(value)) return "SSRN";
+  if (/\b10\.1101\//i.test(value)) return "bioRxiv";
+  return undefined;
+}
+
+function hasFormalIdentifier(item: Zotero.Item): boolean {
+  const identifiers = [getField(item, "DOI"), getField(item, "url")];
+  return identifiers.some((value) =>
+    !getPreprintSignal(value) &&
+    (/\b10\.\d{4,9}\/\S+/i.test(value) ||
+      /^https?:\/\/(?:[^/]+\.)?(?:acm\.org|ieee\.org|springer\.com|nature\.com|sciencedirect\.com|wiley\.com|oup\.com|thecvf\.com|aclanthology\.org)\/\S/i.test(value)),
   );
 }
 
@@ -270,16 +313,13 @@ function extractAclAnthologyHints(value: string): AclAnthologyHint[] {
       continue;
     }
 
-    if (/^acl-(long|short|main)$/.test(code)) {
-      push({ value: "ACL", year });
-    } else if (code === "emnlp-main") {
-      push({ value: "EMNLP", year });
-    } else if (/^naacl-(long|short|main)$/.test(code)) {
-      push({ value: "NAACL", year });
-    } else if (code === "coling-main") {
-      push({ value: "COLING", year });
-    } else if (/^eacl-(long|short|main)$/.test(code)) {
-      push({ value: "EACL", year });
+    const track = code.match(/^(acl|emnlp|naacl|coling|eacl)-(long|main|short|demos?|industry)$/);
+    if (track) {
+      const suffix: Record<string, string> = {
+        short: " Short Paper", demo: " System Demonstrations",
+        demos: " System Demonstrations", industry: " Industry Track",
+      };
+      push({ value: track[1].toUpperCase() + (suffix[track[2]] || ""), year });
     }
   }
 
@@ -331,12 +371,34 @@ function addIdentifierHints(
     );
   }
 
-  if (/cvpr\d{4}w\b|_cvprw_\d{4}_paper/.test(normalizedIdentifierText)) {
+  const cvprWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:cvpr\d{4}w\d*|cvprw\d*|cvpr[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+  const iccvWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:iccv\d{4}w\d*|iccvw\d*|iccv[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+  const eccvWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:eccv\d{4}w\d*|eccvw\d*|eccv[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+  const wacvWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:wacv\d{4}w\d*|wacvw\d*|wacv[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+
+  const hasCVPRWorkshopSignal =
+    cvprWorkshopPattern.test(normalizedIdentifierText) ||
+    hasWorkshopMarker(venueContext);
+  if (cvprWorkshopPattern.test(normalizedIdentifierText)) {
     addCandidate(candidates, "CVPR Workshops", "identifier", "conference");
   } else if (
-    /cvpr\d{4}\/html|_cvpr_\d{4}_paper/.test(normalizedIdentifierText)
+    !hasCVPRWorkshopSignal &&
+    /(?:^|[^a-z0-9])(?:cvpr\d{4}\/html|_cvpr_\d{4}_paper)(?=$|[^a-z0-9])/i.test(normalizedIdentifierText)
   ) {
     addCandidate(candidates, "CVPR", "identifier", "conference", venueContext);
+  }
+  if (iccvWorkshopPattern.test(normalizedIdentifierText)) {
+    addCandidate(candidates, "ICCV Workshops", "identifier", "conference");
+  }
+  if (eccvWorkshopPattern.test(normalizedIdentifierText)) {
+    addCandidate(candidates, "ECCV Workshops", "identifier", "conference");
+  }
+  if (wacvWorkshopPattern.test(normalizedIdentifierText)) {
+    addCandidate(candidates, "WACV Workshops", "identifier", "conference");
   }
 
   for (const prefix of extractDoiVenuePrefix(identifierText)) {
@@ -359,16 +421,39 @@ export function extractAnnotatedVenueYear(
   return undefined;
 }
 
+// ECML PKDD 2026 的 Research Track 卷 I–VIII。Springer 引用年份可能晚于会议届次。
+// 卷号来源 https://ecmlpkdd.org/2026/proceedings/ ，只在已确认会议后用于补齐年份。
+const ecmlResearchVolumes2026 = new Set([
+  "9783032376541", "9783032376565", "9783032376640", "9783032376671",
+  "9783032376701", "9783032376732", "9783032376763", "9783032376787",
+]);
+
+/** 匹配整卷或章节 DOI，避免把其他 Springer 图书的出版年份当作会议年份。 */
+function getProceedingsYear(item: Zotero.Item, abbr?: string): string | undefined {
+  if (abbr !== "ECML-PKDD") return undefined;
+  for (const field of ["DOI", "url"]) {
+    const isbn = getField(item, field).match(
+      /(?:^|\/)10\.1007\/(978-?3-?032-?\d{5}-?\d)(?:_\d+)?\/?(?:[?#].*)?$/i,
+    )?.[1];
+    if (isbn && ecmlResearchVolumes2026.has(isbn.replace(/-/g, ""))) return "2026";
+  }
+  return undefined;
+}
+
 /**
  * 完整的条目匹配：venue 解析 → 目录匹配 → 合并条目级年份标注。
  * 列缓存重算与诊断实时计算都必须走这里，保证两者看到一致的结果。
  */
 export function resolveItemMatch(item: Zotero.Item): MatchResult {
   const resolution = resolveVenueCandidates(item);
-  const result = matchCandidates(resolution.candidates, resolution.isPreprint);
+  const result = matchCandidates(resolution.candidates, resolution.isPreprint, resolution);
   // 手动标注年份（Extra venue 行）最权威，优先于命中候选自带的年份。
   const annotatedYear = extractAnnotatedVenueYear(getField(item, "extra"));
   if (annotatedYear) return { ...result, year: annotatedYear };
+  if (result.status === "matched" && !result.year) {
+    const year = getProceedingsYear(item, result.abbr);
+    if (year) return { ...result, year, yearSource: "proceedings-doi" };
+  }
   // ACL Anthology DOI/URL 的结构化年份（如 2025.naacl-long.392）：
   // 无论哪个候选命中（proceedings 长名模糊命中时候选不携带年份），
   // 该年份都成立；仅在产生 venue 判定（matched/none）时合并。
@@ -444,12 +529,22 @@ export function resolveVenueCandidates(item: Zotero.Item): VenueResolution {
     addVenueField(candidates, getField(item, "seriesTitle"), "seriesTitle");
   }
 
-  for (const abbr of extractBracketAbbr(getField(item, "title"))) {
-    addCandidate(candidates, abbr, "title");
+  if (itemType !== "conferencePaper") {
+    for (const field of ["proceedingsTitle", "conferenceName"]) {
+      addVenueField(candidates, getField(item, field), field, "conference");
+    }
   }
 
   for (const venue of extractExtraVenues(getField(item, "extra"))) {
     addVenueField(candidates, venue, "extra");
+  }
+
+  if (
+    ["conferencePaper", "bookSection"].includes(itemType) &&
+    !candidates.some(isFormalVenueCandidate)
+  ) {
+    const suffix = getField(item, "title").match(/\(([A-Za-z][A-Za-z0-9+/-]{1,})\)$/);
+    if (suffix) addCandidate(candidates, suffix[1], "title");
   }
 
   for (const hint of extractExtraCommentsVenueHints(getField(item, "extra"))) {
@@ -466,9 +561,20 @@ export function resolveVenueCandidates(item: Zotero.Item): VenueResolution {
     addVenueField(candidates, line, "extra:bare");
   }
 
+  const preprintPlatform =
+    candidates.map((candidate) => getPreprintPlatform(candidate.value)).find(Boolean) ||
+    ["archiveID", "repository", "libraryCatalog", "DOI", "url", "extra"]
+      .map((field) => getPreprintSignal(getField(item, field)))
+      .find(Boolean);
   return {
     candidates,
-    isPreprint: isPreprint(item),
     anthologyYear: extractAclAnthologyYear(identifierText),
+    itemType,
+    preprintPlatform,
+    isPreprint: itemType === "preprint" || Boolean(
+      preprintPlatform &&
+      !candidates.some(isFormalVenueCandidate) &&
+      !hasFormalIdentifier(item),
+    ),
   };
 }

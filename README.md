@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/github/license/oroiteS/ccf-for-zotero?style=flat-square" alt="License">
 </p>
 
-当前版本：`0.2.22`
+当前源码版本为 `0.2.27`。
 
 ## 界面预览
 
@@ -44,7 +44,7 @@
 
 ## 安装
 
-1. 前往 [Releases](https://github.com/oroiteS/ccf-for-zotero/releases) 下载 `ccf-for-zotero-0.2.22-zotero11.xpi`。
+1. 前往 [Releases](https://github.com/oroiteS/ccf-for-zotero/releases) 下载所需版本的 `.xpi` 文件。
 2. 打开 Zotero，进入 `工具` -> `插件`。
 3. 点击右上角齿轮，选择 `Install Add-on From File...`。
 4. 选择下载的 `.xpi` 文件，安装后重启 Zotero。
@@ -61,7 +61,21 @@
 
 在同一设置页的「显示设置」中可切换 CCF 列的经典或简洁格式：默认经典格式（如 `CCF A | AAAI 2027`），简洁格式如 `A|AAAI 2027`、`arXiv 2027`。此设置不影响 CAS 列或识别结果。
 
-「CCF 排序模式」默认保留原有的等级优先排序，也可选择年份优先，再点击文献列表的 CCF 列：年份从新到旧，同年按 A、B、C、T1、T2、T3、preprint、None、Unknown 顺序排列。年份沿用 CCF 徽章的显示规则，没有可靠年份的条目排在已知年份之后；带 arXiv 信号但已匹配 CCF 的条目仍按其匹配等级排序。如果当前排序方向相反，再点击一次 CCF 列；反向时年份和等级顺序都会反转。
+「CCF 排序模式」默认保留原有的等级优先排序，也可选择年份优先，再点击文献列表的 CCF 列：年份从新到旧，同年按 A、B、C、T1、T2、T3、非主会、preprint、None、Unknown 顺序排列。年份沿用 CCF 徽章的显示规则，没有可靠年份的条目排在已知年份之后；带 arXiv 信号但已匹配 CCF 的条目仍按其匹配等级排序。如果当前排序方向相反，再点击一次 CCF 列；反向时年份和等级顺序都会反转。
+
+### 非主会论文
+
+非主会论文默认用灰色标签显示类型、关联主会简称和年份。例如，经典格式显示 `Findings | EMNLP 2026`，简洁格式显示 `Findings|EMNLP 2026`。悬停可查看关联主会等级和识别依据。主会线索冲突时，列表只保留类型和可用年份，悬停可查看候选。
+
+非主会论文在统计中单列，正式等级留空，按等级升序时默认排在正式分级之后。独立入选目录的 Workshop 仍按自己的等级显示。严格目录模式会加上 `None ·` 前缀。自定义模式可以为 Findings、Workshop、Short Paper 和 Demo 设置个人参考等级。参考等级（如 `B*`）只在悬停提示中显示，可用于个人排序。
+
+CCF 列变窄时，放不下的文字会用省略号截断。拉宽列或悬停即可查看完整信息。
+
+目录外的刊会可显示内置简称，如 `None|IJMLC 2024`、`None|ICTIR 2025`。部分长会议名也会采用与全称相符的括号简称。悬停可查看原名。
+
+### 自动识别与缓存
+
+可以分别控制新增或修改时的自动识别、启动时的后台预热。两个项目都启用时，右键和工具菜单可以一次刷新 CCF 和 CAS。设置页可查看缓存数量、内置目录版本，也可以清理自动结果。自动识别开启时，列表中的未缓存条目会在后台重新识别。
 
 ## 识别结果
 
@@ -71,9 +85,13 @@
 | --- | --- |
 | `A\|AAAI 2027`（A/B/C） | 命中 CCF 国际推荐目录，显示等级、来源和年份 |
 | `T1\|期刊名`（T1/T2/T3） | 命中 CCF 计算领域高质量科技期刊目录 |
+| `Workshop\|CVPR 2026` | 关联 CVPR 的研讨会论文 |
+| `Findings\|EMNLP 2026` | EMNLP Findings 论文 |
+| `Short\|ACL 2026` | ACL 短文 |
 | `None\|来源` | 已识别出出版物，但不在当前 CCF 目录中 |
 | `arXiv 2027` | 只有预印本线索时，显示 arXiv 和可用的条目日期年份 |
 | `CAS 1区/2区/3区/4区` | 命中内置 CAS 期刊分区快照 |
+| `CAS 待确认` | 有多个候选期刊，可在诊断中核对刊名和 ISSN |
 | `CAS None` | 已识别为期刊，但当前快照中没有对应记录 |
 | `N/A` | 条目不是期刊，CAS 不适用 |
 | `Unknown` | 当前元数据不足以确定出版物身份 |
@@ -87,7 +105,7 @@
 - CCF：搜索会议/期刊简称、全称、中文分类或英文领域词。
 - CAS：搜索 ISSN、期刊简称、全称、大类或小类。
 
-手动设置、忽略状态和自动识别结果分别保存，手动选择不会被后续自动刷新覆盖。
+刷新和清理自动缓存都会保留手动设置与忽略状态。选择「恢复自动匹配」会移除所选项目的手动设置和忽略状态，并重新识别。恢复 CCF 自动匹配时也会移除 Extra 中的 `CCF Venue:` 行，其他行保留。
 
 ## 手动补充会议/期刊信息（Extra 标注）
 
@@ -117,6 +135,8 @@ NAACL 2025
 
 ### 自动年份
 
+ECML-PKDD 研究论文集的引用年份可能晚于会议届次。没有明确标注年份时，插件会从已核对的 2026 年 Research Track 论文集 DOI 补充会议年份，用于显示和排序，保留条目的原始日期。
+
 ACL Anthology DOI/URL（如 `10.18653/v1/2025.naacl-long.392`）自带届次年份，插件会自动识别会议与年份，无需手写。年份优先级：Extra 手动标注 > ACL Anthology DOI > 命中文本自带年份。
 
 ## 数据来源
@@ -130,7 +150,7 @@ CAS 快照的版本、来源哈希和字段说明记录在仓库代码与 [发�
 ## 隐私与性能
 
 - 默认离线运行，不调用 Semantic Scholar、DBLP 或其他联网 API。
-- 结果保存在插件私有缓存中，不修改标题、作者、期刊名、会议名和 `Extra`。
+- 自动识别只写插件私有缓存。手动设置 CCF 时会在可写条目的 `Extra` 中更新 `CCF Venue:` 行。
 - 不创建子笔记，不向外部上传文献数据。
 - 自定义列读取缓存，批量任务分批让出界面并支持取消。
 
@@ -148,7 +168,7 @@ pnpm run audit:cas-catalog
 
 ## 致谢
 
-本项目参考了以下项目的数据组织和 Zotero 插件实现：
+本项目从 [nyaru177/ccf-for-zotero](https://github.com/nyaru177/ccf-for-zotero) 分叉，已移植上游截至 `3354ea4` 的识别、缓存与界面改进。另参考以下项目。
 
 - [CCF-Rank](https://github.com/GroundbreakerLhy/CCF-Rank)
 - [Zotero CCF Plus](https://github.com/Fangziyang0910/zotero-ccf-plus)

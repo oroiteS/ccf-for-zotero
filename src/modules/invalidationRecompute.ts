@@ -1,3 +1,6 @@
+import { isBackgroundWarmupRunning } from "./backgroundWarmup";
+import { isClassificationRunning, tryStartClassification } from "./classificationTask";
+import { getAutoClassifyNewItems } from "./pluginPrefs";
 import { hasBundledCASSnapshot } from "./casCatalog";
 import { isInitializationRunning } from "./initialization";
 import {
@@ -21,8 +24,8 @@ import { softRefreshItemsView } from "./viewRefresh";
 
 const RECOMPUTE_DEBOUNCE_MS = 2000;
 const RECOMPUTE_RETRY_MS = 5000;
-const RECOMPUTE_SAVE_BATCH_SIZE = 25;
-const RECOMPUTE_VIEW_REFRESH_EVERY = 25;
+const RECOMPUTE_SAVE_BATCH_SIZE = 250;
+const YIELD_BUDGET_MS = 25;
 const RECOMPUTE_PROGRESS_EVERY = 25;
 // 低于该数量时静默处理，避免为单条编辑弹出进度窗口。
 const RECOMPUTE_PROGRESS_THRESHOLD = 20;
@@ -235,7 +238,12 @@ export async function runInvalidationRecomputeNow(): Promise<InvalidationRecompu
     return { ...emptyResult, skipped: true };
   }
 
-  if (isInitializationRunning()) {
+  if (!getAutoClassifyNewItems()) {
+    pendingIDs.clear();
+    return emptyResult;
+  }
+
+  if (isInitializationRunning() || isClassificationRunning() || isBackgroundWarmupRunning()) {
     // 初始化会整库重建缓存，避免与它竞争；保留队列稍后重试。
     if (pendingIDs.size > 0) {
       scheduleRecompute(RECOMPUTE_RETRY_MS);
@@ -258,6 +266,11 @@ export async function runInvalidationRecomputeNow(): Promise<InvalidationRecompu
   const total = ccfItems.length + casItems.length;
   if (total === 0) return emptyResult;
 
+  const release = tryStartClassification();
+  if (!release) {
+    queueInvalidationRecompute(ids);
+    return { ...emptyResult, skipped: true };
+  }
   const job: RecomputeJob = { id: nextJobID++, cancelRequested: false };
   activeJob = job;
   for (const id of ids) inFlightIDs.add(id);
@@ -268,23 +281,22 @@ export async function runInvalidationRecomputeNow(): Promise<InvalidationRecompu
 
   const win = Zotero?.getMainWindows?.()[0] as any | undefined;
   let done = 0;
-  let changedItems: Zotero.Item[] = [];
-  const flushView = () => {
-    if (changedItems.length === 0) return;
-    softRefreshItemsView(changedItems);
-    changedItems = [];
-  };
+  let lastYield = Date.now();
+  const changedItems = new Set<Zotero.Item>();
   const onItemDone = async (item: Zotero.Item) => {
     done += 1;
-    changedItems.push(item);
-    if (changedItems.length >= RECOMPUTE_VIEW_REFRESH_EVERY) flushView();
+    changedItems.add(item);
     if (
       job.progressWindow &&
       (done === 1 || done === total || done % RECOMPUTE_PROGRESS_EVERY === 0)
     ) {
       updateProgress(job, done, total);
     }
-    await delay(win, 0);
+    // 首条让出一次以便处理紧随其后的编辑通知，之后按时间片让出。
+    if (done === 1 || Date.now() - lastYield >= YIELD_BUDGET_MS) {
+      await delay(win, 0);
+      lastYield = Date.now();
+    }
   };
 
   try {
@@ -310,7 +322,7 @@ export async function runInvalidationRecomputeNow(): Promise<InvalidationRecompu
     }
 
     if (jobGeneration === generation && !job.cancelRequested) {
-      flushView();
+      softRefreshItemsView([...changedItems]);
     }
     closeProgress(job, done, total);
     return { processed: done, ccfItems: ccfItems.length, casItems: casItems.length, skipped: false };
@@ -318,6 +330,7 @@ export async function runInvalidationRecomputeNow(): Promise<InvalidationRecompu
     ztoolkit.log("CCF/CAS invalidation recompute failed", error);
     return { processed: done, ccfItems: ccfItems.length, casItems: casItems.length, skipped: true };
   } finally {
+    release();
     if (activeJob?.id === job.id) {
       activeJob = undefined;
       inFlightIDs.clear();

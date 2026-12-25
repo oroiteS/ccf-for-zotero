@@ -4,6 +4,8 @@ const MAX_DIRECT_ROW_LOOKUPS = 250;
 const RESORT_DEBOUNCE_MS = 250;
 
 let ccfSortColumnKey: string | undefined;
+// Zotero 10 的其他窗口合并刷新，避免大批量更新时逐条枚举全部窗口。
+const deferredRows = new Set<string>();
 let resortTimer: ReturnType<typeof setTimeout> | undefined;
 const sortingViews = new WeakMap<object, { pending: boolean }>();
 
@@ -14,27 +16,48 @@ export function setCCFSortColumnKey(key: string | undefined): void {
     clearTimeout(resortTimer);
     resortTimer = undefined;
   }
+  if (ccfSortColumnKey !== nextKey) deferredRows.clear();
   ccfSortColumnKey = nextKey;
 }
 
 /** 收集所有已加载的资料库标签，旧版 Zotero 每个窗口只有一个列表。 */
-function getItemViews(): Set<any> {
+function getItemViews(preferred?: Window): Set<any> {
   const views = new Set<any>();
-  for (const win of Zotero.getMainWindows?.() || []) {
-    const pane = (win as any).ZoteroPane;
+  for (const win of preferred ? [preferred] : Zotero.getMainWindows?.() || []) {
+    if (win.closed) continue;
+    const pane = getWindowZoteroPane(win);
     for (const library of pane?.libraryViews ?? [pane]) {
       if (library?.itemsView) views.add(library.itemsView);
     }
   }
-  const activeView = Zotero.getActiveZoteroPane?.()?.itemsView;
+  const activeView = !preferred && Zotero.getActiveZoteroPane?.()?.itemsView;
   if (activeView) views.add(activeView);
   return views;
 }
 
-function isCCFPrimarySort(view: any): boolean {
-  if (!ccfSortColumnKey || typeof view?.getSortField !== "function") return false;
+/** 选择操作只取命令所在的窗口，避免借用其他窗口的选择。 */
+export function getWindowZoteroPane(win: Window) {
+  const main = win as _ZoteroTypes.MainWindow;
+  return main.ZoteroPane ?? main.ZoteroPane_Local;
+}
+
+let casSortColumnKey: string | undefined;
+
+/** 记录 Zotero 注册时返回的完整 CAS 列键。 */
+export function setCASSortColumnKey(key: string | undefined) {
+  casSortColumnKey = key;
+  if (!key && !ccfSortColumnKey && resortTimer !== undefined) {
+    clearTimeout(resortTimer);
+    resortTimer = undefined;
+    deferredRows.clear();
+  }
+}
+
+function isRankingPrimarySort(view: any): boolean {
+  if (typeof view?.getSortField !== "function") return false;
   try {
-    return view.getSortField() === ccfSortColumnKey;
+    const field = view.getSortField();
+    return Boolean(field && (field === ccfSortColumnKey || field === casSortColumnKey));
   } catch (error) {
     ztoolkit.log("Could not determine Zotero item view sort field", error);
     return false;
@@ -49,7 +72,7 @@ function invalidateItemTree(view: any): void {
 
 /** 同一视图的异步排序串行化；排序期间的新变动合并为下一次排序。 */
 function resortItemTree(view: any, cacheAlreadyCleared = false): boolean {
-  if (!isCCFPrimarySort(view) || typeof view?.sort !== "function") return false;
+  if (!isRankingPrimarySort(view) || typeof view?.sort !== "function") return false;
   const current = sortingViews.get(view);
   if (current) {
     current.pending = true;
@@ -78,13 +101,18 @@ function resortItemTree(view: any, cacheAlreadyCleared = false): boolean {
 }
 
 /** 高频单条刷新仅排队一次，并在执行时检查各窗口当前的主排序列。 */
-function scheduleCCFResort(): void {
-  if (!ccfSortColumnKey) return;
+function scheduleRankingResort(): void {
+  if (!ccfSortColumnKey && !casSortColumnKey) return;
   if (resortTimer !== undefined) clearTimeout(resortTimer);
   resortTimer = setTimeout(() => {
     resortTimer = undefined;
     try {
-      for (const view of getItemViews()) resortItemTree(view);
+      const active = Zotero.getActiveZoteroPane?.()?.itemsView;
+      for (const view of getItemViews()) {
+        if (deferredRows.size && view !== active) invalidateRowsInView(view, deferredRows);
+        resortItemTree(view);
+      }
+      deferredRows.clear();
     } catch (error) {
       ztoolkit.log("Could not schedule Zotero item view sorting", error);
     }
@@ -237,19 +265,19 @@ function clearItemTreeRowCache(itemsView: any, ids: number[] | true): void {
   }
 }
 
-export function invalidateItemRows(targets: RefreshTarget[]): boolean {
-  if (!targets.length) return false;
-  const itemIDs = collectTargetItemIDs(targets);
-  if (!itemIDs.size) return false;
-  const pane = Zotero.getActiveZoteroPane?.();
-  const activeView = pane?.itemsView;
-  // 旧版保持单视图快速路径。新版各标签分别缓存行，切换后也要显示最新结果。
-  if (pane && "libraryViews" in pane) {
-    for (const view of getItemViews()) {
-      if (view !== activeView) invalidateRowsInView(view, itemIDs);
-    }
+export function invalidateItemRows(targets: RefreshTarget[], win?: Window): boolean {
+  const ids = collectTargetItemIDs(targets);
+  if (!ids.size) return false;
+  const pane = !win && Zotero.getActiveZoteroPane?.();
+  if (pane && !("libraryViews" in pane) && resortTimer !== undefined) {
+    for (const id of ids) deferredRows.add(id);
+    return invalidateRowsInView(pane.itemsView, ids);
   }
-  return invalidateRowsInView(activeView, itemIDs);
+  let updated = false;
+  for (const view of getItemViews(win)) {
+    if (invalidateRowsInView(view, ids)) updated = true;
+  }
+  return updated;
 }
 
 /** 清除一个列表中目标条目的缓存，并重绘对应行。 */
@@ -291,19 +319,14 @@ function invalidateRowsInView(itemsView: any, itemIDs: Set<string>): boolean {
   }
 }
 
-function invalidateActiveItemTree(): boolean {
-  try {
-    const itemsView = Zotero.getActiveZoteroPane?.()?.itemsView as any;
-    // 整树重绘前同样要先清行数据缓存，否则重绘仍会读取 _rowCache 旧值。
-    clearItemTreeRowCache(itemsView, true);
-    return [
-      callViewMethod(itemsView?.tree, "invalidate"),
-      callViewMethod(itemsView?._tree, "invalidate"),
-    ].some(Boolean);
-  } catch (error) {
-    ztoolkit.log("Could not soft-refresh Zotero item view", error);
-    return false;
+/** 没有可定位的行时，清除整个列表的行缓存。 */
+function invalidateActiveItemTree(win?: Window): boolean {
+  let updated = false;
+  for (const view of getItemViews(win)) {
+    clearItemTreeRowCache(view, true);
+    if (callViewMethod(view.tree || view._tree, "invalidate") || callViewMethod(view, "invalidate")) updated = true;
   }
+  return updated;
 }
 
 /** 显示设置是全局的，清除所有已打开主窗口的行缓存并重绘。 */
@@ -318,19 +341,19 @@ export function refreshAllItemTrees(options: { resort?: boolean } = {}): void {
   }
 }
 
-export function softRefreshItemsView(targets: RefreshTarget[] = []): boolean {
-  scheduleCCFResort();
-  if (invalidateItemRows(targets)) return true;
+export function softRefreshItemsView(targets: RefreshTarget[] = [], win?: Window): boolean {
+  scheduleRankingResort();
+  if (invalidateItemRows(targets, win)) return true;
 
   // 定向行失效失败（目标行不在当前视图、行 API 缺失等）时退化为
   // 整树轻量失效，确保缓存补算后可见行总能重绘，而不是停在 Unknown。
-  return invalidateActiveItemTree();
+  return invalidateActiveItemTree(win);
 }
 
 export function refreshItemsViewAndMaintainSelection(
   targets: RefreshTarget[] = [],
 ): boolean {
-  scheduleCCFResort();
+  scheduleRankingResort();
   if (invalidateItemRows(targets)) return true;
 
   if (targets.length > 0) {

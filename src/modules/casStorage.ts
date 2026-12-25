@@ -3,6 +3,8 @@ import { getCASMatcherVersion } from "./casMatcher";
 import { CASItemState, CASMatchResult } from "./casTypes";
 import { getJournalInputFingerprint } from "./journalIdentity";
 import { readJSONPreference, writeJSONPreference } from "./preferenceStore";
+import { clearAutomaticStates, countCachedStates } from "./cacheStatistics";
+import { notifyCacheChanged } from "./cacheEvents";
 
 const CAS_STORE_KEY = `${config.prefsPrefix}.casState`;
 const CAS_STORE_VERSION = 1;
@@ -14,10 +16,7 @@ interface CASStateStore {
 
 let casStoreCache: CASStateStore | undefined;
 const invalidatedItemIDs = new Set<string>();
-
-function emptyCASStore(): CASStateStore {
-  return { version: CAS_STORE_VERSION, items: {} };
-}
+const verifiedItemKeys = new Set<string>();
 
 function readCASStoreFromPrefs(): CASStateStore {
   const parsed = readJSONPreference<Partial<CASStateStore>>(CAS_STORE_KEY, {});
@@ -37,6 +36,7 @@ function loadCASStore(): CASStateStore {
 function saveCASStore(store: CASStateStore) {
   writeJSONPreference(CAS_STORE_KEY, store);
   casStoreCache = store;
+  notifyCacheChanged();
 }
 
 export function getCASItemKey(item: Zotero.Item): string {
@@ -46,6 +46,7 @@ export function getCASItemKey(item: Zotero.Item): string {
 export function clearCASStorageMemoryCache() {
   casStoreCache = undefined;
   invalidatedItemIDs.clear();
+  verifiedItemKeys.clear();
 }
 
 export interface GetStoredCASStateOptions {
@@ -54,8 +55,13 @@ export interface GetStoredCASStateOptions {
 
 export function invalidateCASItemStates(ids: Array<string | number>) {
   for (const id of ids) {
-    invalidatedItemIDs.add(String(id));
+    const idStr = String(id);
+    invalidatedItemIDs.add(idStr);
   }
+}
+
+export function getCachedCASState(item: Zotero.Item): CASItemState | undefined {
+  return loadCASStore().items[getCASItemKey(item)];
 }
 
 export function getStoredCASState(
@@ -63,48 +69,78 @@ export function getStoredCASState(
   catalogVersion: string,
   options: GetStoredCASStateOptions = {},
 ): CASItemState | undefined {
-  const state = loadCASStore().items[getCASItemKey(item)];
-  if (!state) return undefined;
-  if (state.source === "manual") return state;
-  if (invalidatedItemIDs.has(String(item.id))) return undefined;
-
-  const validateInputFingerprint = options.validateInputFingerprint !== false;
-  if (
-    state.catalogVersion === catalogVersion &&
-    state.matcherVersion === getCASMatcherVersion() &&
-    (!validateInputFingerprint ||
-      !state.inputFingerprint ||
-      state.inputFingerprint === getJournalInputFingerprint(item))
-  ) {
+  const itemKey = getCASItemKey(item);
+  const state = loadCASStore().items[itemKey];
+  const itemID = String(item.id);
+  if (!state || state.source === "manual") {
+    invalidatedItemIDs.delete(itemID);
     return state;
   }
-  return undefined;
+  if (
+    state.catalogVersion !== catalogVersion ||
+    state.matcherVersion !== getCASMatcherVersion()
+  ) return undefined;
+
+  const invalidated = invalidatedItemIDs.has(itemID);
+  const needsCheck =
+    invalidated ||
+    options.validateInputFingerprint !== false ||
+    !verifiedItemKeys.has(itemKey);
+  if (needsCheck) {
+    if (state.inputFingerprint) {
+      if (state.inputFingerprint !== getJournalInputFingerprint(item)) {
+        verifiedItemKeys.delete(itemKey);
+        return undefined;
+      }
+      invalidatedItemIDs.delete(itemID);
+      verifiedItemKeys.add(itemKey);
+    } else if (invalidated) {
+      return undefined;
+    } else {
+      verifiedItemKeys.add(itemKey);
+    }
+  }
+  return state;
 }
 
 export function saveCASMatchResults(
-  entries: Array<{ item: Zotero.Item; result: CASMatchResult }>,
+  entries: Array<{ item: Zotero.Item; result: CASMatchResult; inputFingerprint?: string }>,
   catalogVersion: string,
+  preserveManual = false,
 ) {
   if (entries.length === 0) return;
 
   const store = loadCASStore();
+  const items = { ...store.items };
   const updatedAt = new Date().toISOString();
   const matcherVersion = getCASMatcherVersion();
+  const savedKeys: string[] = [];
+  const savedIDs: string[] = [];
 
-  for (const { item, result } of entries) {
+  let changed = false;
+  for (const { item, result, inputFingerprint } of entries) {
     const itemKey = getCASItemKey(item);
-    invalidatedItemIDs.delete(String(item.id));
-    store.items[itemKey] = {
+    if (preserveManual && store.items[itemKey]?.source === "manual") continue;
+    // 批次让出界面后，条目可能已被编辑；旧结果不可清除新的失效标记。
+    if (inputFingerprint !== undefined && inputFingerprint !== getJournalInputFingerprint(item)) continue;
+    items[itemKey] = {
       ...result,
       itemKey,
       catalogVersion,
       matcherVersion,
-      inputFingerprint: getJournalInputFingerprint(item),
+      inputFingerprint: inputFingerprint ?? getJournalInputFingerprint(item),
       updatedAt,
     };
+    savedKeys.push(itemKey);
+    savedIDs.push(String(item.id));
+    changed = true;
   }
 
-  saveCASStore(store);
+  if (changed) {
+    saveCASStore({ ...store, items });
+    for (const id of savedIDs) invalidatedItemIDs.delete(id);
+    for (const key of savedKeys) verifiedItemKeys.add(key);
+  }
 }
 
 export function saveCASMatchResult(
@@ -130,24 +166,53 @@ export function saveManualCASMatches(
 }
 
 export function ignoreCASItems(items: Zotero.Item[]) {
+  if (items.length === 0) return;
   const store = loadCASStore();
+  const nextItems = { ...store.items };
   const updatedAt = new Date().toISOString();
   for (const item of items) {
     const itemKey = getCASItemKey(item);
-    store.items[itemKey] = {
+    nextItems[itemKey] = {
       itemKey,
       status: "ignored",
       source: "manual",
       updatedAt,
     };
   }
-  saveCASStore(store);
+  saveCASStore({ ...store, items: nextItems });
+  for (const item of items) {
+    invalidatedItemIDs.delete(String(item.id));
+    verifiedItemKeys.delete(getCASItemKey(item));
+  }
 }
 
 export function clearCASItemStates(items: Zotero.Item[]) {
+  if (items.length === 0) return;
   const store = loadCASStore();
+  const nextItems = { ...store.items };
+  let changed = false;
   for (const item of items) {
-    delete store.items[getCASItemKey(item)];
+    const itemKey = getCASItemKey(item);
+    if (itemKey in nextItems) {
+      delete nextItems[itemKey];
+      changed = true;
+    }
   }
-  saveCASStore(store);
+  if (changed) {
+    saveCASStore({ ...store, items: nextItems });
+    for (const item of items) {
+      invalidatedItemIDs.delete(String(item.id));
+      verifiedItemKeys.delete(getCASItemKey(item));
+    }
+  }
+}
+
+export function getCASCacheStatistics() {
+  return countCachedStates(loadCASStore().items);
+}
+
+export function clearAutoCASStates(): number {
+  const cleared = clearAutomaticStates(loadCASStore(), saveCASStore);
+  if (cleared > 0) verifiedItemKeys.clear();
+  return cleared;
 }
